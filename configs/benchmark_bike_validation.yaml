@@ -21,3 +21,8 @@ models:
     normalize: true
     optimizer: "powell"
     maxiter: 200
+  lightgbm:
+    n_estimators: 200
+    num_leaves: 15
+    min_child_samples: 20
+    use_weekday: true

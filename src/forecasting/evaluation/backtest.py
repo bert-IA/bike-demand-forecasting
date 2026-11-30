@@ -6,14 +6,17 @@ import numpy as np
 import polars as pl
 
 from forecasting.config import INITIAL_TRAIN_DAYS, MAX_FILLABLE_GAP_DAYS, SEASON_LENGTH_DAYS
-from forecasting.data.prepare_series import build_daily_grid, compute_quality
+from forecasting.data.prepare_series import (
+    build_daily_grid,
+    compute_quality,
+)
 from forecasting.evaluation.metrics import (
     mase_from_reference,
     rmsse_from_reference,
     seasonal_naive_reference,
     wape,
 )
-from forecasting.models.protocol import ForecastModel
+from forecasting.models.protocol import ForecastModel, GlobalForecastModel
 
 
 @dataclass(frozen=True)
@@ -134,22 +137,14 @@ def prepare_training_at_cutoff(
     return report, train
 
 
-def run_cutoff(
-    data: pl.DataFrame,
+def build_seasonal_references(
+    train: pl.DataFrame,
     cutoff: datetime,
-    model_factory: Callable[[], ForecastModel],
-    *,
-    horizon: int,
-    season_length: int = SEASON_LENGTH_DAYS,
-    initial_train_days: int = INITIAL_TRAIN_DAYS,
-) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
-    """Prepare data and generate forecasts for one cutoff."""
-    if horizon < 1:
-        raise ValueError(f"horizon must be at least 1, got {horizon}")
+    season_length: int,
+) -> pl.DataFrame:
+    """Build seasonal-naive references for each training series."""
     if season_length < 1:
         raise ValueError(f"season_length must be at least 1, got {season_length}")
-    report, train = prepare_training_at_cutoff(data, cutoff, initial_train_days=initial_train_days)
-    forecast_tables: list[pl.DataFrame] = []
     reference_rows: list[dict[str, object]] = []
     for current_id in train["series_id"].unique():
         series_train = train.filter(pl.col("series_id") == current_id).sort("timestamp")
@@ -166,6 +161,39 @@ def run_cutoff(
                 "reference_status": reference_status,
             }
         )
+    return pl.DataFrame(
+        reference_rows,
+        schema={
+            "series_id": pl.String,
+            "cutoff": pl.Datetime("us"),
+            "season_length": pl.Int64,
+            "naive_mae": pl.Float64,
+            "naive_mse": pl.Float64,
+            "reference_status": pl.String,
+        },
+    )
+
+
+def run_cutoff(
+    data: pl.DataFrame,
+    cutoff: datetime,
+    model_factory: Callable[[], ForecastModel],
+    *,
+    horizon: int,
+    season_length: int = SEASON_LENGTH_DAYS,
+    initial_train_days: int = INITIAL_TRAIN_DAYS,
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    """Prepare data and generate forecasts for one cutoff."""
+    if horizon < 1:
+        raise ValueError(f"horizon must be at least 1, got {horizon}")
+    if season_length < 1:
+        raise ValueError(f"season_length must be at least 1, got {season_length}")
+    report, train = prepare_training_at_cutoff(data, cutoff, initial_train_days=initial_train_days)
+    forecast_tables: list[pl.DataFrame] = []
+    references = build_seasonal_references(train, cutoff, season_length)
+    for current_id in train["series_id"].unique():
+        series_train = train.filter(pl.col("series_id") == current_id).sort("timestamp")
+        y_train = series_train["y"].to_numpy()
         model = model_factory()
         model.fit(y_train)
         predictions = model.predict(horizon)
@@ -200,17 +228,76 @@ def run_cutoff(
             }
         )
 
-    references = pl.DataFrame(
-        reference_rows,
-        schema={
-            "series_id": pl.String,
-            "cutoff": pl.Datetime("us"),
-            "season_length": pl.Int64,
-            "naive_mae": pl.Float64,
-            "naive_mse": pl.Float64,
-            "reference_status": pl.String,
-        },
+    return report, forecasts, references
+
+
+def run_global_cutoff(
+    data: pl.DataFrame,
+    cutoff: datetime,
+    model_factory: Callable[[], GlobalForecastModel],
+    *,
+    horizon: int,
+    season_length: int = SEASON_LENGTH_DAYS,
+    initial_train_days: int = INITIAL_TRAIN_DAYS,
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    """Prepare data and generate global forecasts for one cutoff."""
+    if horizon < 1:
+        raise ValueError(f"horizon must be at least 1, got {horizon}")
+    if season_length < 1:
+        raise ValueError(f"season_length must be at least 1, got {season_length}")
+
+    report, train = prepare_training_at_cutoff(data, cutoff, initial_train_days=initial_train_days)
+    references = build_seasonal_references(train, cutoff, season_length)
+
+    if train.is_empty():
+        forecasts = pl.DataFrame(
+            schema={
+                "series_id": pl.String,
+                "cutoff": pl.Datetime("us"),
+                "timestamp": pl.Datetime("us"),
+                "y_pred": pl.Float64,
+            }
+        )
+        return report, forecasts, references
+
+    model = model_factory()
+    model.fit(train, horizon)
+    predictions = model.predict()
+
+    forecasts = (
+        predictions.select(
+            "series_id",
+            "timestamp",
+            "y_pred",
+        )
+        .with_columns(cutoff=pl.lit(cutoff))
+        .select("series_id", "cutoff", "timestamp", "y_pred")
     )
+
+    keys = ["series_id", "timestamp"]
+    if forecasts.select(keys).null_count().sum_horizontal().item() > 0:
+        raise ValueError("Forecast keys must not contain null values")
+    if forecasts.select(keys).is_duplicated().any():
+        raise ValueError("Forecast keys must be unique")
+    if forecasts["y_pred"].null_count() > 0 or not forecasts["y_pred"].is_finite().all():
+        raise ValueError("Predictions must not contain null or non-finite values")
+
+    expected = (
+        train.select("series_id")
+        .unique()
+        .join(
+            pl.DataFrame(
+                {"timestamp": [cutoff + timedelta(days=day) for day in range(1, horizon + 1)]}
+            ),
+            how="cross",
+        )
+    )
+    actual = forecasts.select(keys)
+
+    missing = expected.join(actual, on=keys, how="anti")
+    unexpected = actual.join(expected, on=keys, how="anti")
+    if not missing.is_empty() or not unexpected.is_empty():
+        raise ValueError("Forecasts do not match the expected series and dates")
 
     return report, forecasts, references
 
@@ -237,6 +324,43 @@ def run_backtest(
     references: list[pl.DataFrame] = []
     for cutoff in cutoffs:
         report, forecast, reference = run_cutoff(
+            data,
+            cutoff,
+            model_factory,
+            horizon=horizon,
+            season_length=season_length,
+            initial_train_days=initial_train_days,
+        )
+        report = report.with_columns(cutoff=pl.lit(cutoff))
+        reports.append(report)
+        forecasts.append(forecast)
+        references.append(reference)
+    all_reports = pl.concat(reports)
+    all_forecasts = pl.concat(forecasts)
+    all_references = pl.concat(references)
+    return all_reports, all_forecasts, all_references
+
+
+def run_global_backtest(
+    data: pl.DataFrame,
+    cutoffs: list[datetime],
+    model_factory: Callable[[], GlobalForecastModel],
+    horizon: int,
+    season_length: int = SEASON_LENGTH_DAYS,
+    *,
+    initial_train_days: int = INITIAL_TRAIN_DAYS,
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    """Run global forecasts at each cutoff."""
+    if not cutoffs:
+        raise ValueError("cutoffs must not be empty")
+    if len(cutoffs) != len(set(cutoffs)):
+        raise ValueError("cutoffs must be unique")
+    reports: list[pl.DataFrame] = []
+    forecasts: list[pl.DataFrame] = []
+    references: list[pl.DataFrame] = []
+
+    for cutoff in cutoffs:
+        report, forecast, reference = run_global_cutoff(
             data,
             cutoff,
             model_factory,

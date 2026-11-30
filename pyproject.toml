@@ -11,6 +11,8 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "duckdb>=1.5.6",
     "httpx>=0.28.1",
+    "lightgbm>=4.7.0",
+    "mlforecast>=1.1.0",
     "numpy>=2.5.4",
     "pandera>=0.34.1",
     "polars>=2.0.0",

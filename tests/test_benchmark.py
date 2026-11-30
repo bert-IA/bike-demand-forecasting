@@ -27,9 +27,12 @@ from forecasting.evaluation.benchmark import (
     load_benchmark_config,
     load_benchmark_data,
     parse_benchmark_config,
+    parse_lightgbm_config,
     parse_sarima_config,
     parse_validation_config,
     run_benchmark,
+    run_global_model_benchmark,
+    run_global_validation_backtest,
     run_model_benchmark,
     run_models_benchmark,
     run_validation_backtest,
@@ -40,6 +43,7 @@ from forecasting.evaluation.benchmark import (
 from forecasting.models.exponential_smoothing import SeasonalExponentialSmoothing
 from forecasting.models.holt_winters import DampedHoltWinters
 from forecasting.models.last_value import LastValueNaive
+from forecasting.models.lightgbm import GlobalLightGBM
 from forecasting.models.protocol import ForecastModel
 from forecasting.models.sarima import SeasonalARIMA
 from forecasting.models.seasonal_naive import SeasonalNaive
@@ -1172,3 +1176,351 @@ def test_parse_sarima_config_rejects_invalid_values(
 def test_parse_sarima_config_requires_sarima_section() -> None:
     with pytest.raises(ValueError):
         parse_sarima_config({"models": {}})
+
+
+def test_global_validation_backtest_uses_configured_window() -> None:
+    config: dict[str, object] = {
+        "validation": {
+            "train_start": "2026-03-16",
+            "initial_train_days": 8,
+            "first_cutoff": "2026-03-23",
+            "last_cutoff": "2026-03-23",
+            "horizon_days": 1,
+            "step_days": 1,
+            "test_start": "2026-03-25",
+        }
+    }
+    validation = parse_validation_config(config)
+
+    data = pl.DataFrame(
+        {
+            "series_id": ["A"] * 11,
+            "timestamp": [datetime(2026, 3, day) for day in range(15, 26)],
+            "y": [99.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 50.0, 100.0],
+        }
+    )
+    trained_values: list[list[float]] = []
+
+    class FakeGlobalModel:
+        def fit(self, train: pl.DataFrame, horizon: int) -> None:
+            trained_values.append(train.sort("timestamp")["y"].to_list())
+
+        def predict(self) -> pl.DataFrame:
+            return pl.DataFrame(
+                {
+                    "series_id": ["A"],
+                    "timestamp": [datetime(2026, 3, 24)],
+                    "y_pred": [8.0],
+                }
+            )
+
+    reports, forecasts, references = run_global_validation_backtest(
+        data, validation, FakeGlobalModel
+    )
+
+    evaluation, wape_scores, scaled_scores = evaluate_validation_forecasts(
+        data, validation, forecasts, references
+    )
+
+    assert reports["eligible"].item() is True
+    assert trained_values == [[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]]
+    assert forecasts["timestamp"].to_list() == [datetime(2026, 3, 24)]
+    assert evaluation["y_true"].item() == 50.0
+    assert wape_scores["wape"].item() == pytest.approx(0.84)
+    assert scaled_scores["mase"].item() == pytest.approx(6.0)
+
+
+def test_global_model_benchmark_matches_local_perimeter() -> None:
+    config: dict[str, object] = {
+        "validation": {
+            "train_start": "2026-03-16",
+            "initial_train_days": 8,
+            "first_cutoff": "2026-03-23",
+            "last_cutoff": "2026-03-23",
+            "horizon_days": 1,
+            "step_days": 1,
+            "test_start": "2026-03-25",
+        }
+    }
+    validation = parse_validation_config(config)
+    data = pl.DataFrame(
+        {
+            "series_id": ["A"] * 9,
+            "timestamp": [datetime(2026, 3, day) for day in range(16, 25)],
+            "y": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 50.0],
+        }
+    )
+
+    class FakeGlobalModel:
+        def fit(self, train: pl.DataFrame, horizon: int) -> None:
+            pass
+
+        def predict(self) -> pl.DataFrame:
+            return pl.DataFrame(
+                {
+                    "series_id": ["A"],
+                    "timestamp": [datetime(2026, 3, 24)],
+                    "y_pred": [8.0],
+                }
+            )
+
+    local = run_model_benchmark(data, validation, LastValueNaive)
+    global_result = run_global_model_benchmark(data, validation, FakeGlobalModel)
+
+    validate_comparison_perimeter({"local": local.evaluation, "global": global_result.evaluation})
+    validate_comparison_references({"local": local.references, "global": global_result.references})
+
+    assert global_result.evaluation["y_true"].item() == 50.0
+    assert global_result.wape_scores["wape"].item() == pytest.approx(0.84)
+    assert global_result.scaled_scores["mase"].item() == pytest.approx(6.0)
+
+
+def test_run_models_benchmark_combines_local_and_global_models() -> None:
+    config: dict[str, object] = {
+        "validation": {
+            "train_start": "2026-03-16",
+            "initial_train_days": 8,
+            "first_cutoff": "2026-03-23",
+            "last_cutoff": "2026-03-23",
+            "horizon_days": 1,
+            "step_days": 1,
+            "test_start": "2026-03-25",
+        }
+    }
+    validation = parse_validation_config(config)
+    data = pl.DataFrame(
+        {
+            "series_id": ["A"] * 9,
+            "timestamp": [datetime(2026, 3, day) for day in range(16, 25)],
+            "y": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 50.0],
+        }
+    )
+
+    class FakeGlobalModel:
+        def fit(self, train: pl.DataFrame, horizon: int) -> None:
+            pass
+
+        def predict(self) -> pl.DataFrame:
+            return pl.DataFrame(
+                {
+                    "series_id": ["A"],
+                    "timestamp": [datetime(2026, 3, 24)],
+                    "y_pred": [8.0],
+                }
+            )
+
+    results = run_models_benchmark(
+        data,
+        validation,
+        models={"last_value": LastValueNaive},
+        global_models={"global": FakeGlobalModel},
+    )
+
+    assert set(results) == {"last_value", "global"}
+    assert results["last_value"].evaluation["y_true"].item() == 50.0
+    assert results["global"].evaluation["y_true"].item() == 50.0
+    assert results["global"].wape_scores["wape"].item() == pytest.approx(0.84)
+
+    with pytest.raises(ValueError, match="Duplicate model names"):
+        run_models_benchmark(
+            pl.DataFrame(),
+            validation,
+            models={"same_name": LastValueNaive},
+            global_models={"same_name": FakeGlobalModel},
+        )
+
+
+def test_run_benchmark_accepts_global_models() -> None:
+    config = parse_benchmark_config(
+        {
+            "experiment": {"name": "test-global"},
+            "data": {"input_path": "data.parquet"},
+            "validation": {
+                "train_start": "2026-03-16",
+                "initial_train_days": 8,
+                "first_cutoff": "2026-03-23",
+                "last_cutoff": "2026-03-23",
+                "horizon_days": 1,
+                "step_days": 1,
+                "test_start": "2026-03-25",
+            },
+        }
+    )
+    data = pl.DataFrame(
+        {
+            "series_id": ["A"] * 9,
+            "timestamp": [datetime(2026, 3, day) for day in range(16, 25)],
+            "y": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 50.0],
+        }
+    )
+
+    class FakeGlobalModel:
+        def fit(self, train: pl.DataFrame, horizon: int) -> None:
+            pass
+
+        def predict(self) -> pl.DataFrame:
+            return pl.DataFrame(
+                {
+                    "series_id": ["A"],
+                    "timestamp": [datetime(2026, 3, 24)],
+                    "y_pred": [8.0],
+                }
+            )
+
+    returned_config, results = run_benchmark(
+        config,
+        data,
+        models={"last_value": LastValueNaive},
+        global_models={"global": FakeGlobalModel},
+    )
+
+    assert returned_config == config
+    assert set(results) == {"last_value", "global"}
+    assert results["global"].evaluation["y_true"].item() == 50.0
+
+
+def test_benchmark_with_real_global_lightgbm() -> None:
+    config = parse_benchmark_config(
+        {
+            "experiment": {"name": "test-lightgbm"},
+            "data": {"input_path": "data.parquet"},
+            "validation": {
+                "train_start": "2026-01-01",
+                "initial_train_days": 14,
+                "first_cutoff": "2026-01-14",
+                "last_cutoff": "2026-01-14",
+                "horizon_days": 2,
+                "step_days": 2,
+                "test_start": "2026-01-17",
+            },
+        }
+    )
+    start = datetime(2026, 1, 1)
+    data = pl.DataFrame(
+        {
+            "series_id": [series for series in ("A", "B") for _ in range(16)],
+            "timestamp": [start + timedelta(days=day) for _ in ("A", "B") for day in range(16)],
+            "y": [float(base + day) for base in (10, 100) for day in range(16)],
+        }
+    )
+
+    _, results = run_benchmark(
+        config,
+        data,
+        models={"last_value": LastValueNaive},
+        global_models={"lightgbm": GlobalLightGBM},
+    )
+
+    assert set(results) == {"last_value", "lightgbm"}
+    forecasts = results["lightgbm"].forecasts
+    assert forecasts.height == 4
+    assert forecasts["y_pred"].is_finite().all()
+    assert results["lightgbm"].evaluation["is_evaluable"].all()
+
+
+def test_parse_lightgbm_config_reads_yaml(tmp_path: Path) -> None:
+    config_file = tmp_path / "benchmark.yaml"
+    config_file.write_text(
+        """
+models:
+    lightgbm:
+        n_estimators: 200
+        num_leaves: 15
+        min_child_samples: 20
+        use_weekday : False
+""",
+        encoding="utf-8",
+    )
+
+    config = load_benchmark_config(config_file)
+    result = parse_lightgbm_config(config)
+
+    assert result.n_estimators == 200
+    assert result.num_leaves == 15
+    assert result.min_child_samples == 20
+    assert not result.use_weekday
+
+
+def test_parse_lightgbm_config_accepts_boundary_values() -> None:
+    result = parse_lightgbm_config(
+        {
+            "models": {
+                "lightgbm": {
+                    "n_estimators": 1,
+                    "num_leaves": 2,
+                    "min_child_samples": 0,
+                    "use_weekday": True,
+                }
+            }
+        }
+    )
+
+    assert result.n_estimators == 1
+    assert result.num_leaves == 2
+    assert result.min_child_samples == 0
+    assert result.use_weekday is True
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("n_estimators", 0),
+        ("n_estimators", True),
+        ("num_leaves", 1),
+        ("num_leaves", True),
+        ("min_child_samples", -1),
+        ("min_child_samples", True),
+        ("min_child_samples", "20"),
+        ("use_weekday", "false"),
+        ("use_weekday", 0),
+        ("use_weekday", 1),
+        ("use_weekday", None),
+    ],
+)
+def test_parse_lightgbm_config_rejects_invalid_values(
+    key: str,
+    value: object,
+) -> None:
+    parameters: dict[str, object] = {
+        "n_estimators": 200,
+        "num_leaves": 15,
+        "min_child_samples": 20,
+        "use_weekday": False,
+    }
+    parameters[key] = value
+
+    with pytest.raises(ValueError, match=key):
+        parse_lightgbm_config({"models": {"lightgbm": parameters}})
+
+
+@pytest.mark.parametrize(
+    "missing", ["n_estimators", "num_leaves", "min_child_samples", "use_weekday"]
+)
+def test_parse_lightgbm_config_requires_each_parameter(missing: str) -> None:
+    parameters: dict[str, object] = {
+        "n_estimators": 200,
+        "num_leaves": 15,
+        "min_child_samples": 20,
+        "use_weekday": False,
+    }
+    del parameters[missing]
+
+    with pytest.raises(ValueError, match=missing):
+        parse_lightgbm_config({"models": {"lightgbm": parameters}})
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {"models": []},
+        {"models": {}},
+        {"models": {"lightgbm": []}},
+        {"models": {"lightgbm": {1: 42}}},
+    ],
+)
+def test_parse_lightgbm_config_rejects_invalid_sections(
+    config: dict[str, object],
+) -> None:
+    with pytest.raises(ValueError):
+        parse_lightgbm_config(config)
