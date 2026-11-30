@@ -68,3 +68,33 @@ a convergence warning stops the benchmark.
 Mean MASE was 1.1317, compared with 1.0935 for seasonal exponential
 smoothing. Mean WAPE was 0.2702. These results are preliminary:
 the model configuration has not been tuned and no champion is selected.
+
+## Exploratory global LightGBM runs
+
+Two script runs compared the direct global LightGBM with and without the
+weekday of the forecast date. Both used 200 estimators, 15 leaves and a
+minimum of 20 observations per leaf. The weekday was supplied as a known
+future dynamic feature.
+
+| LightGBM configuration | Mean MASE | Mean WAPE |
+|---|---:|---:|
+| Without weekday | 1.3850 | 0.2752 |
+| With weekday | 1.1450 | 0.2184 |
+
+Both runs used the validation protocol above. Their evaluated observations
+and seasonal references were verified to be identical. Their recorded data
+and lockfile SHA-256 hashes also match. Each mean gives equal weight to each
+valid series-cutoff score: MASE was available for 1,305 pairs and WAPE for
+1,304. The mean WAPE is not a WAPE calculated over all observations.
+
+With weekday, LightGBM had a lower MASE on 911 of the 1,305 pairs, against
+394 without weekday. In the weekday run, seasonal exponential smoothing
+had a mean MASE of 1.0935 and a mean WAPE of 0.2314. It had a lower MASE
+than LightGBM on 749 pairs, against 556 for LightGBM.
+
+These are exploratory comparisons: LightGBM parameters were selected on the
+validation cutoffs, and series-cutoff pairs are not independent. Both runs
+recorded `git_dirty=true`, so their metadata do not establish that weekday
+was the only code difference. A clean, reproducible comparison is still
+needed. The final test period remains excluded from the benchmark, but part
+of it was previously examined during EDA and is therefore not fully blind.

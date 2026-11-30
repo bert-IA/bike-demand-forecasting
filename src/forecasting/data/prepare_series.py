@@ -152,3 +152,15 @@ def build_daily_grid(daily: pl.DataFrame, selection: pl.DataFrame) -> pl.DataFra
         )
         .drop("is_zero", "run_id", "run_length")
     )
+
+
+def fill_imputed_values_causally(grid: pl.DataFrame) -> pl.DataFrame:
+    """Replace interpolated values with the last observed value per series."""
+    result = grid.sort("series_id", "timestamp")
+    result = result.with_columns(
+        pl.when(pl.col("is_imputed")).then(None).otherwise(pl.col("y")).alias("y")
+    )
+    result = result.with_columns(pl.col("y").forward_fill().over("series_id").alias("y"))
+    if result["y"].null_count() > 0:
+        raise ValueError("No previous observed value available for an imputed day")
+    return result

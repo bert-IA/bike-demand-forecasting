@@ -4,7 +4,12 @@ from typing import Any
 import polars as pl
 import pytest
 
-from forecasting.data.prepare_series import build_daily_grid, compute_quality, select_series
+from forecasting.data.prepare_series import (
+    build_daily_grid,
+    compute_quality,
+    fill_imputed_values_causally,
+    select_series,
+)
 
 # {series_id: {day_of_january: y}}. A missing day means no row at all.
 SAMPLE_SERIES: dict[str, dict[int, int]] = {
@@ -272,3 +277,63 @@ def test_quality_longest_gap_includes_days_before_first_positive() -> None:
 
     assert row(quality, "B")["first_positive_timestamp"] == datetime(2026, 1, 1)
     assert row(quality, "B")["longest_gap"] == 9
+
+
+def test_causal_fill_uses_previous_value_within_each_series() -> None:
+    grid = pl.DataFrame(
+        {
+            "series_id": ["A", "A", "A", "B", "B", "B"],
+            "timestamp": [
+                datetime(2026, 1, 1),
+                datetime(2026, 1, 2),
+                datetime(2026, 1, 3),
+                datetime(2026, 1, 1),
+                datetime(2026, 1, 2),
+                datetime(2026, 1, 3),
+            ],
+            "y": [10.0, 20.0, 30.0, 100.0, 150.0, 200.0],
+            "is_imputed": [False, True, False, False, True, False],
+        }
+    )
+
+    result = fill_imputed_values_causally(grid).sort("series_id", "timestamp")
+
+    assert result["y"].to_list() == [10.0, 10.0, 30.0, 100.0, 100.0, 200.0]
+    assert result["is_imputed"].to_list() == grid["is_imputed"].to_list()
+
+
+def test_causal_fill_does_not_use_later_observations() -> None:
+    grid = pl.DataFrame(
+        {
+            "series_id": ["A", "A", "A"],
+            "timestamp": [
+                datetime(2026, 1, 1),
+                datetime(2026, 1, 2),
+                datetime(2026, 1, 3),
+            ],
+            "y": [10.0, 20.0, 30.0],
+            "is_imputed": [False, True, False],
+        }
+    )
+
+    changed_future = grid.with_columns(pl.Series("y", [10.0, 50.0, 90.0]))
+
+    original = fill_imputed_values_causally(grid)
+    changed = fill_imputed_values_causally(changed_future)
+
+    assert original["y"].to_list()[:2] == [10.0, 10.0]
+    assert changed["y"].to_list()[:2] == [10.0, 10.0]
+
+
+def test_causal_fill_rejects_missing_initial_value() -> None:
+    grid = pl.DataFrame(
+        {
+            "series_id": ["A", "A"],
+            "timestamp": [datetime(2026, 1, 1), datetime(2026, 1, 2)],
+            "y": [10.0, 20.0],
+            "is_imputed": [True, False],
+        }
+    )
+
+    with pytest.raises(ValueError, match="previous"):
+        fill_imputed_values_causally(grid)

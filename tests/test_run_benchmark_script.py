@@ -9,8 +9,9 @@ from types import SimpleNamespace
 import polars as pl
 import pytest
 
-from forecasting.evaluation.benchmark import SARIMAConfig
-from forecasting.models.protocol import ForecastModel
+from forecasting.evaluation.benchmark import LightGBMConfig, SARIMAConfig
+from forecasting.models.lightgbm import GlobalLightGBM
+from forecasting.models.protocol import ForecastModel, GlobalForecastModel
 from forecasting.models.sarima import SeasonalARIMA
 
 
@@ -81,6 +82,12 @@ def test_runs_save_results_in_separate_directories(
         "optimizer": "lbfgs",
         "maxiter": 123,
     }
+    lightgbm_settings = {
+        "n_estimators": 200,
+        "num_leaves": 15,
+        "min_child_samples": 20,
+        "use_weekday": True,
+    }
 
     def fake_capture_metadata(
         *args: object,
@@ -92,6 +99,8 @@ def test_runs_save_results_in_separate_directories(
         benchmark_config: object,
         data: object,
         models: dict[str, Callable[[], ForecastModel]],
+        *,
+        global_models: dict[str, Callable[[], GlobalForecastModel]],
     ) -> tuple[object, dict[str, SimpleNamespace]]:
         model = models["sarima"]()
         assert isinstance(model, SeasonalARIMA)
@@ -102,12 +111,26 @@ def test_runs_save_results_in_separate_directories(
         assert model.optimizer == "lbfgs"
         assert model.maxiter == 123
 
-        return benchmark_config, {name: result for name in models}
+        global_model = global_models["lightgbm"]()
+        assert isinstance(global_model, GlobalLightGBM)
+        assert global_model._use_weekday is True
+
+        params = global_model._model.models["lightgbm"].get_params()
+        assert params["n_estimators"] == 200
+        assert params["num_leaves"] == 15
+        assert params["min_child_samples"] == 20
+
+        return benchmark_config, {name: result for name in (*models, *global_models)}
 
     monkeypatch.setitem(
         script_globals,
         "load_benchmark_config",
-        lambda path: {"models": {"sarima": sarima_settings}},
+        lambda path: {
+            "models": {
+                "sarima": sarima_settings,
+                "lightgbm": lightgbm_settings,
+            }
+        },
     )
     monkeypatch.setitem(script_globals, "datetime", FixedClock)
     monkeypatch.setitem(script_globals, "parse_benchmark_config", lambda raw: config)
@@ -122,10 +145,10 @@ def test_runs_save_results_in_separate_directories(
 
     main()
     output = capsys.readouterr().out
-    assert output.count("Valid WAPE scores: 2/3") == 8
-    assert output.count("Valid MASE scores: 2/3") == 8
-    assert output.count("Valid RMSSE scores: 1/3") == 8
-    assert output.count("complete horizons : 1") == 8
+    assert output.count("Valid WAPE scores: 2/3") == 10
+    assert output.count("Valid MASE scores: 2/3") == 10
+    assert output.count("Valid RMSSE scores: 1/3") == 10
+    assert output.count("complete horizons : 1") == 10
     directories = list(results_dir.iterdir())
     assert len(directories) == 2
     assert all(directory.is_dir() for directory in directories)
@@ -136,6 +159,7 @@ def test_runs_save_results_in_separate_directories(
         "seasonal_naive_7",
         "exponential_smoothing_7",
         "sarima",
+        "lightgbm",
     ]
     expected_files = {"20260101_120000_metadata.json"}
     expected_files.update(
@@ -148,6 +172,7 @@ def test_runs_save_results_in_separate_directories(
         metadata = json.loads((directory / "20260101_120000_metadata.json").read_text())
         assert metadata["marker"] == "test"
         assert metadata["model_configs"]["sarima"] == sarima_settings
+        assert metadata["model_configs"]["lightgbm"] == lightgbm_settings
         for model in model_names:
             for kind in ("reports", "references", "evaluation"):
                 path = directory / f"20260101_120000_{model}_{kind}.parquet"
@@ -166,7 +191,19 @@ def test_missing_scores_skip_ranking_and_save_results(
     config_dir = tmp_path / "configs"
     config_dir.mkdir()
     (config_dir / "benchmark_bike_validation.yaml").write_text("test: true\n")
-    monkeypatch.setitem(script_globals, "__file__", str(tmp_path / "scripts" / "run_benchmark.py"))
+
+    monkeypatch.setitem(
+        script_globals,
+        "__file__",
+        str(tmp_path / "scripts" / "run_benchmark.py"),
+    )
+    monkeypatch.setitem(
+        script_globals,
+        "parse_lightgbm_config",
+        lambda raw: LightGBMConfig(
+            n_estimators=200, num_leaves=15, min_child_samples=20, use_weekday=True
+        ),
+    )
 
     @dataclass
     class FakeMetadata:
@@ -211,6 +248,7 @@ def test_missing_scores_skip_ranking_and_save_results(
         "seasonal_naive_7": make_result(0.1, 0.2),
         "exponential_smoothing_7": make_result(0.2, 0.3),
         "sarima": make_result(0.15, 0.25),
+        "lightgbm": make_result(0.2, 0.3),
     }
 
     monkeypatch.setitem(script_globals, "load_benchmark_config", lambda path: {})
@@ -232,7 +270,7 @@ def test_missing_scores_skip_ranking_and_save_results(
     monkeypatch.setitem(
         script_globals,
         "run_benchmark",
-        lambda config, data, models: (config, results),
+        lambda config, data, models, *, global_models: (config, results),
     )
 
     main()
@@ -246,4 +284,4 @@ def test_missing_scores_skip_ranking_and_save_results(
 
     directories = list((tmp_path / "data" / "results").iterdir())
     assert len(directories) == 1
-    assert len(list(directories[0].iterdir())) == 25
+    assert len(list(directories[0].iterdir())) == 31

@@ -25,13 +25,15 @@ from forecasting.evaluation.benchmark import (
     load_benchmark_config,
     load_benchmark_data,
     parse_benchmark_config,
+    parse_lightgbm_config,
     parse_sarima_config,
     run_benchmark,
 )
 from forecasting.evaluation.tracing import capture_metadata, save_metadata
 from forecasting.models.exponential_smoothing import SeasonalExponentialSmoothing
 from forecasting.models.last_value import LastValueNaive
-from forecasting.models.protocol import ForecastModel
+from forecasting.models.lightgbm import GlobalLightGBM
+from forecasting.models.protocol import ForecastModel, GlobalForecastModel
 from forecasting.models.sarima import SeasonalARIMA
 from forecasting.models.seasonal_naive import SeasonalNaive
 
@@ -65,6 +67,7 @@ def main() -> None:
     config_load = load_benchmark_config(config_path)
     benchmark_config = parse_benchmark_config(config_load)
     sarima_config = parse_sarima_config(config_load)
+    lgbm_config = parse_lightgbm_config(config_load)
     data = load_benchmark_data(project_root, benchmark_config.input_path)
 
     # 2. Define baseline models
@@ -83,8 +86,17 @@ def main() -> None:
         # "holt_winters_damped": lambda: DampedHoltWinters(season_length=7),
     }
 
+    global_models: dict[str, Callable[[], GlobalForecastModel]] = {
+        "lightgbm": lambda: GlobalLightGBM(
+            n_estimators=lgbm_config.n_estimators,
+            num_leaves=lgbm_config.num_leaves,
+            min_child_samples=lgbm_config.min_child_samples,
+            use_weekday=lgbm_config.use_weekday,
+        ),
+    }
+
     print("🤖 Models to benchmark:")
-    for name in models:
+    for name in (*models, *global_models):
         print(f"   - {name}")
     print()
 
@@ -93,14 +105,19 @@ def main() -> None:
         project_root / benchmark_config.input_path,
         data,
         project_root,
-        model_configs={"sarima": asdict(sarima_config)},
+        model_configs={
+            "sarima": asdict(sarima_config),
+            "lightgbm": asdict(lgbm_config),
+        },
     )
 
     # 3. Run the benchmark
     print("⏳ Running benchmark...")
     start_time = datetime.now()
 
-    config_returned, results = run_benchmark(benchmark_config, data, models)
+    config_returned, results = run_benchmark(
+        benchmark_config, data, models, global_models=global_models
+    )
 
     elapsed = datetime.now() - start_time
     print(f"✅ Benchmark completed in {elapsed.total_seconds():.1f}s")

@@ -18,9 +18,11 @@ from forecasting.evaluation.backtest import (
     rolling_origin_folds,
     run_backtest,
     run_cutoff,
+    run_global_backtest,
+    run_global_cutoff,
     summarize_at_cutoff,
 )
-from forecasting.models.protocol import ForecastModel
+from forecasting.models.protocol import ForecastModel, GlobalForecastModel
 
 
 def test_rolling_origin_folds_hand_computed() -> None:
@@ -1977,3 +1979,328 @@ def test_run_backtest_uses_configured_minimum_training_days() -> None:
 
     assert reports.sort("cutoff")["eligible"].to_list() == [True, True]
     assert forecasts.height == 2
+
+
+def test_run_global_cutoff_predicts_all_eligible_series() -> None:
+    start = datetime(2026, 1, 1)
+    cutoff = start + timedelta(days=9)
+
+    data = pl.DataFrame(
+        {
+            "series_id": [series for series in ("A", "B") for _ in range(12)],
+            "timestamp": [start + timedelta(days=day) for _ in ("A", "B") for day in range(12)],
+            "y": [float(base + day) for base in (10, 100) for day in range(12)],
+        }
+    )
+
+    class FakeGlobalModel:
+        def fit(self, train: pl.DataFrame, horizon: int) -> None:
+            self.train = train
+            self.horizon = horizon
+
+        def predict(self) -> pl.DataFrame:
+            rows = [
+                {
+                    "series_id": series_id,
+                    "timestamp": cutoff + timedelta(days=day),
+                    "y_pred": 42.0,
+                }
+                for series_id in ("A", "B")
+                for day in range(1, self.horizon + 1)
+            ]
+            return pl.DataFrame(rows)
+
+    model = FakeGlobalModel()
+    report, forecasts, references = run_global_cutoff(
+        data,
+        cutoff,
+        lambda: model,
+        horizon=2,
+        season_length=2,
+        initial_train_days=5,
+    )
+
+    assert report["eligible"].sum() == 2
+    assert model.train["timestamp"].max() == cutoff
+    assert forecasts.sort("series_id", "timestamp").select("series_id", "timestamp").rows() == [
+        ("A", cutoff + timedelta(days=1)),
+        ("A", cutoff + timedelta(days=2)),
+        ("B", cutoff + timedelta(days=1)),
+        ("B", cutoff + timedelta(days=2)),
+    ]
+    assert references["series_id"].sort().to_list() == ["A", "B"]
+
+
+def test_run_global_cutoff_rejects_missing_series() -> None:
+    start = datetime(2026, 1, 1)
+    cutoff = start + timedelta(days=9)
+
+    data = pl.DataFrame(
+        {
+            "series_id": [series for series in ("A", "B") for _ in range(10)],
+            "timestamp": [start + timedelta(days=day) for _ in ("A", "B") for day in range(10)],
+            "y": [10.0] * 10 + [20.0] * 10,
+        }
+    )
+
+    class IncompleteModel:
+        def fit(self, train: pl.DataFrame, horizon: int) -> None:
+            pass
+
+        def predict(self) -> pl.DataFrame:
+            return pl.DataFrame(
+                {
+                    "series_id": ["A", "A"],
+                    "timestamp": [
+                        cutoff + timedelta(days=1),
+                        cutoff + timedelta(days=2),
+                    ],
+                    "y_pred": [10.0, 10.0],
+                }
+            )
+
+    with pytest.raises(ValueError, match="expected series and dates"):
+        run_global_cutoff(
+            data,
+            cutoff,
+            IncompleteModel,
+            horizon=2,
+            season_length=2,
+            initial_train_days=5,
+        )
+
+
+@pytest.mark.parametrize("invalid", [None, float("nan"), float("inf"), float("-inf")])
+def test_run_global_cutoff_rejects_invalid_predictions(
+    invalid: float | None,
+) -> None:
+    start = datetime(2026, 1, 1)
+    cutoff = start + timedelta(days=9)
+    data = pl.DataFrame(
+        {
+            "series_id": ["A"] * 10,
+            "timestamp": [start + timedelta(days=day) for day in range(10)],
+            "y": [10.0] * 10,
+        }
+    )
+
+    class InvalidModel:
+        def fit(self, train: pl.DataFrame, horizon: int) -> None:
+            pass
+
+        def predict(self) -> pl.DataFrame:
+            return pl.DataFrame(
+                {
+                    "series_id": ["A", "A"],
+                    "timestamp": [
+                        cutoff + timedelta(days=1),
+                        cutoff + timedelta(days=2),
+                    ],
+                    "y_pred": [10.0, invalid],
+                }
+            )
+
+    with pytest.raises(ValueError, match="non-finite"):
+        run_global_cutoff(
+            data,
+            cutoff,
+            InvalidModel,
+            horizon=2,
+            season_length=2,
+            initial_train_days=5,
+        )
+
+
+def test_run_global_cutoff_rejects_duplicate_forecasts() -> None:
+    start = datetime(2026, 1, 1)
+    cutoff = start + timedelta(days=9)
+    data = pl.DataFrame(
+        {
+            "series_id": ["A"] * 10,
+            "timestamp": [start + timedelta(days=day) for day in range(10)],
+            "y": [10.0] * 10,
+        }
+    )
+
+    class DuplicateModel:
+        def fit(self, train: pl.DataFrame, horizon: int) -> None:
+            pass
+
+        def predict(self) -> pl.DataFrame:
+            return pl.DataFrame(
+                {
+                    "series_id": ["A", "A"],
+                    "timestamp": [cutoff + timedelta(days=1)] * 2,
+                    "y_pred": [10.0, 10.0],
+                }
+            )
+
+    with pytest.raises(ValueError, match="unique"):
+        run_global_cutoff(
+            data,
+            cutoff,
+            DuplicateModel,
+            horizon=2,
+            season_length=2,
+            initial_train_days=5,
+        )
+
+
+def test_run_global_cutoff_without_eligible_series() -> None:
+    cutoff = datetime(2026, 1, 1)
+    data = pl.DataFrame(
+        {
+            "series_id": ["A"],
+            "timestamp": [cutoff],
+            "y": [10.0],
+        }
+    )
+
+    def make_model() -> GlobalForecastModel:
+        raise AssertionError("A model should not be created")
+
+    report, forecasts, references = run_global_cutoff(
+        data,
+        cutoff,
+        make_model,
+        horizon=2,
+        initial_train_days=5,
+    )
+
+    assert report["eligible"].item() is False
+    assert forecasts.is_empty()
+    assert forecasts.columns == ["series_id", "cutoff", "timestamp", "y_pred"]
+    assert references.is_empty()
+
+
+def test_global_and_local_cutoffs_share_references() -> None:
+    start = datetime(2026, 1, 1)
+    cutoff = start + timedelta(days=9)
+    rows = [
+        {
+            "series_id": series_id,
+            "timestamp": start + timedelta(days=day),
+            "y": float(base + day * day),
+        }
+        for series_id, base in (("A", 10), ("B", 100))
+        for day in range(10)
+        if not (series_id == "A" and day == 4)
+    ]
+    data = pl.DataFrame(rows)
+
+    class FakeLocalModel:
+        def fit(self, train: NDArray[np.float64]) -> None:
+            pass
+
+        def predict(self, horizon: int) -> NDArray[np.float64]:
+            return np.zeros(horizon, dtype=np.float64)
+
+    class FakeGlobalModel:
+        def fit(self, train: pl.DataFrame, horizon: int) -> None:
+            pass
+
+        def predict(self) -> pl.DataFrame:
+            return pl.DataFrame(
+                {
+                    "series_id": ["A", "A", "B", "B"],
+                    "timestamp": [
+                        cutoff + timedelta(days=1),
+                        cutoff + timedelta(days=2),
+                        cutoff + timedelta(days=1),
+                        cutoff + timedelta(days=2),
+                    ],
+                    "y_pred": [0.0] * 4,
+                }
+            )
+
+    _, _, local_references = run_cutoff(
+        data,
+        cutoff,
+        FakeLocalModel,
+        horizon=2,
+        season_length=2,
+        initial_train_days=5,
+    )
+    _, _, global_references = run_global_cutoff(
+        data,
+        cutoff,
+        FakeGlobalModel,
+        horizon=2,
+        season_length=2,
+        initial_train_days=5,
+    )
+
+    assert_frame_equal(
+        local_references.sort("series_id"),
+        global_references.sort("series_id"),
+    )
+
+
+def test_run_global_backtest_combines_cutoffs() -> None:
+    start = datetime(2026, 1, 1)
+    cutoffs = [
+        start + timedelta(days=9),
+        start + timedelta(days=11),
+    ]
+    data = pl.DataFrame(
+        {
+            "series_id": ["A"] * 12,
+            "timestamp": [start + timedelta(days=day) for day in range(12)],
+            "y": [float(day + 1) for day in range(12)],
+        }
+    )
+
+    class FakeGlobalModel:
+        def fit(self, train: pl.DataFrame, horizon: int) -> None:
+            cutoff = train["timestamp"].max()
+            assert isinstance(cutoff, datetime)
+            self.cutoff = cutoff
+            self.horizon = horizon
+
+        def predict(self) -> pl.DataFrame:
+            return pl.DataFrame(
+                {
+                    "series_id": ["A"] * self.horizon,
+                    "timestamp": [
+                        self.cutoff + timedelta(days=day) for day in range(1, self.horizon + 1)
+                    ],
+                    "y_pred": [10.0] * self.horizon,
+                }
+            )
+
+    reports, forecasts, references = run_global_backtest(
+        data,
+        cutoffs,
+        FakeGlobalModel,
+        horizon=2,
+        season_length=2,
+        initial_train_days=5,
+    )
+
+    assert reports["cutoff"].sort().to_list() == cutoffs
+    assert references["cutoff"].sort().to_list() == cutoffs
+    assert forecasts.sort("cutoff", "timestamp").select("cutoff", "timestamp").rows() == [
+        (cutoff, cutoff + timedelta(days=day)) for cutoff in cutoffs for day in (1, 2)
+    ]
+
+
+@pytest.mark.parametrize(
+    "cutoffs",
+    [
+        [],
+        [datetime(2026, 1, 1), datetime(2026, 1, 1)],
+    ],
+)
+def test_run_global_backtest_rejects_empty_or_duplicate_cutoffs(
+    cutoffs: list[datetime],
+) -> None:
+    def make_model() -> GlobalForecastModel:
+        raise AssertionError("A model should not be created")
+
+    with pytest.raises(ValueError):
+        run_global_backtest(
+            pl.DataFrame(),
+            cutoffs,
+            make_model,
+            horizon=2,
+        )

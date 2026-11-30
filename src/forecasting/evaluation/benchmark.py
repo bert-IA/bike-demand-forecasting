@@ -12,8 +12,9 @@ from forecasting.evaluation.backtest import (
     evaluate_scaled_metrics_by_series,
     evaluate_wape_by_series,
     run_backtest,
+    run_global_backtest,
 )
-from forecasting.models.protocol import ForecastModel
+from forecasting.models.protocol import ForecastModel, GlobalForecastModel
 
 
 def load_benchmark_config(path: Path) -> dict[str, object]:
@@ -356,39 +357,16 @@ def run_model_benchmark(
     )
 
 
-def run_models_benchmark(
-    data: pl.DataFrame,
-    validation: ValidationConfig,
-    models: dict[str, Callable[[], ForecastModel]],
-) -> dict[str, ModelBenchmarkResult]:
-    """Run and evaluate each model in the benchmark."""
-
-    results: dict[str, ModelBenchmarkResult] = {}
-
-    for name, factory in models.items():
-        results[name] = run_model_benchmark(data, validation, factory)
-
-    evaluations: dict[str, pl.DataFrame] = {}
-    for name, result in results.items():
-        evaluations[name] = result.evaluation
-
-    validate_comparison_perimeter(evaluations)
-
-    references: dict[str, pl.DataFrame] = {}
-    for name, result in results.items():
-        references[name] = result.references
-
-    validate_comparison_references(references)
-
-    return results
-
-
 def run_benchmark(
     benchmark_config: BenchmarkConfig,
     data: pl.DataFrame,
     models: dict[str, Callable[[], ForecastModel]],
+    *,
+    global_models: dict[str, Callable[[], GlobalForecastModel]] | None = None,
 ) -> tuple[BenchmarkConfig, dict[str, ModelBenchmarkResult]]:
-    benchmark = run_models_benchmark(data, benchmark_config.validation, models)
+    benchmark = run_models_benchmark(
+        data, benchmark_config.validation, models, global_models=global_models
+    )
     return benchmark_config, benchmark
 
 
@@ -523,4 +501,130 @@ def parse_sarima_config(config: dict[str, object]) -> SARIMAConfig:
         normalize=normalize,
         optimizer=optimizer,
         maxiter=maxiter,
+    )
+
+
+def run_global_validation_backtest(
+    data: pl.DataFrame,
+    validation: ValidationConfig,
+    model_factory: Callable[[], GlobalForecastModel],
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    """Run a global model on the configured validation period."""
+
+    filtered_data = get_validation_data(data, validation.train_start, validation.test_start)
+
+    cutoffs = cutoffs_to_datetimes(validation.cutoffs)
+
+    return run_global_backtest(
+        filtered_data,
+        cutoffs,
+        model_factory,
+        horizon=validation.horizon_days,
+        initial_train_days=validation.initial_train_days,
+    )
+
+
+def run_global_model_benchmark(
+    data: pl.DataFrame,
+    validation: ValidationConfig,
+    model_factory: Callable[[], GlobalForecastModel],
+) -> ModelBenchmarkResult:
+    """Run and evaluate one global model on the validation period."""
+
+    reports, forecasts, references = run_global_validation_backtest(
+        data,
+        validation,
+        model_factory,
+    )
+    #    Récupérer reports, forecasts et references.
+
+    evaluation, wape_scores, scaled_scores = evaluate_validation_forecasts(
+        data, validation, forecasts, references
+    )
+
+    return ModelBenchmarkResult(
+        reports, forecasts, references, evaluation, wape_scores, scaled_scores
+    )
+
+
+def run_models_benchmark(
+    data: pl.DataFrame,
+    validation: ValidationConfig,
+    models: dict[str, Callable[[], ForecastModel]],
+    *,
+    global_models: dict[str, Callable[[], GlobalForecastModel]] | None = None,
+) -> dict[str, ModelBenchmarkResult]:
+    if global_models is not None:
+        duplicates = set(models) & set(global_models)
+        if duplicates:
+            raise ValueError(f"Duplicate model names: {duplicates}")
+
+    results: dict[str, ModelBenchmarkResult] = {}
+    for name, factory in models.items():
+        results[name] = run_model_benchmark(data, validation, factory)
+
+    if global_models:
+        for name, global_factory in global_models.items():
+            results[name] = run_global_model_benchmark(data, validation, global_factory)
+
+    evaluations: dict[str, pl.DataFrame] = {}
+    references: dict[str, pl.DataFrame] = {}
+    for name, result in results.items():
+        evaluations[name] = result.evaluation
+        references[name] = result.references
+
+    validate_comparison_perimeter(evaluations)
+    validate_comparison_references(references)
+
+    return results
+
+
+@dataclass(frozen=True)
+class LightGBMConfig:
+    n_estimators: int
+    num_leaves: int
+    min_child_samples: int
+    use_weekday: bool
+
+
+def parse_lightgbm_config(config: dict[str, object]) -> LightGBMConfig:
+    """Parse and validate the LightGBM model settings."""
+    ...
+    if "models" not in config:
+        raise ValueError("section model is missing from configuration")
+
+    models = config.get("models")
+    if not isinstance(models, dict):
+        raise ValueError("models must be a mapping")
+
+    lgbm = models.get("lightgbm")
+    if not isinstance(lgbm, dict):
+        raise ValueError("models.lightGBM must be a mapping")
+
+    if not all(isinstance(key, str) for key in lgbm):
+        raise ValueError("models.lightGBM must be strings")
+
+    n_estimators = get_positive_int(lgbm, "n_estimators")
+
+    num_leaves = get_positive_int(lgbm, "num_leaves")
+    if num_leaves < 2:
+        raise ValueError("num_leaves must be at least 2")
+
+    min_child_samples = lgbm.get("min_child_samples")
+    if (
+        isinstance(min_child_samples, bool)
+        or not isinstance(min_child_samples, int)
+        or min_child_samples < 0
+    ):
+        raise ValueError("min_child_samples must be a non-negative integer")
+
+    use_weekday = lgbm.get("use_weekday")
+    if not isinstance(use_weekday, bool):
+        raise ValueError("use_weekday must be a boolean")
+
+    return LightGBMConfig(
+        n_estimators=n_estimators,
+        num_leaves=num_leaves,
+        min_child_samples=min_child_samples,
+        use_weekday=use_weekday,
     )
