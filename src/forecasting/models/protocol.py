@@ -27,3 +27,21 @@ class GlobalForecastModel(Protocol):
     def predict(self) -> pl.DataFrame:
         """Return forecasts with series_id, timestamp and y_pred columns."""
         ...
+
+
+class ExogenousForecastModel(Protocol):
+    """Interface for a local model using one exogenous variable."""
+
+    def fit(
+        self,
+        train: NDArray[np.float64],
+        *,
+        exog: NDArray[np.float64],
+    ) -> None: ...
+
+    def predict(
+        self,
+        horizon: int,
+        *,
+        exog: NDArray[np.float64],
+    ) -> NDArray[np.float64]: ...

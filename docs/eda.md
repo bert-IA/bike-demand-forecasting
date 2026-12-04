@@ -49,6 +49,47 @@ These cases are targeted findings, not a general exclusion rule for all
 counters. Missing dates, missing hourly timestamps, null values, and observed
 zeros are distinct situations.
 
+### Abrupt count drop at 243 boulevard Saint-Germain
+
+The counter `100050132-101050132` (`243 boulevard Saint Germain NO-SE`) shows
+a sharp change near the end of the validation period. Its daily count falls
+from **1,812 on August 30, 2026** to **217 on August 31**, then to **10 on
+September 1**. The hourly source contains 24 distinct hourly records on each
+day from August 24 through September 21. On August 31, the drop begins at
+09:00 local time; the hourly values from 11:00 onward are mostly zero.
+
+This indicates a real change in the recorded series, rather than a missing
+day or an incomplete day in the downloaded hourly file. It does **not**
+establish why the change happened. A counter or site issue, a traffic change,
+or another cause cannot be distinguished from these data alone.
+
+At the September 7 validation cutoff, the next 14 days had **183 observed
+counts** in total. The forecasts summed to approximately **15,069** for
+SARIMA, **13,579** for SARIMA with French holidays, and **566** for LightGBM.
+This illustrates how a persistent level shift can make a model trained on the
+previous level substantially overforecast. There were no French public
+holidays in this forecast horizon. These predictions are from the exploratory
+run `run-20261204_100122-xnt9278z`; the final test period, starting September
+22, was not used for this analysis.
+
+#### Exploratory causal alert
+
+As a diagnostic only, compare the mean of the last seven observed days up to
+and including a cutoff with the mean of the preceding 28 calendar days. In
+this exploratory check, a ratio below **0.20** was treated as a possible
+abrupt drop; the older window had to contain at least 26 observed days, and
+the recent window had to contain all seven. At the September 7 cutoff, this
+counter had a recent mean of **17.7** and a preceding-window mean of
+**1,686.6** (ratio **0.0105**), so it would be flagged.
+
+The threshold is not calibrated or validated. In the 1,305 eligible
+series-cutoff pairs from the benchmark, the check could be computed for
+1,198 and flagged four; three of those four had a recent mean of zero. This
+is evidence that the rule needs further evaluation, not that it reliably
+identifies counter failures. A future implementation should use it as an
+investigation signal only: do not automatically remove observations, exclude
+a counter, or change a forecast based on this flag.
+
 ## Distribution and counter scales
 
 The distribution of mean daily counts is right-skewed: most counters have

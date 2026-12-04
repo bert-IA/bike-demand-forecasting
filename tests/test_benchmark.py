@@ -8,6 +8,7 @@ import polars as pl
 import pytest
 from numpy.typing import NDArray
 
+import forecasting.evaluation.benchmark as benchmark_module
 from forecasting.evaluation.backtest import (
     attach_actuals_to_forecasts,
     evaluate_scaled_metrics_by_series,
@@ -31,11 +32,13 @@ from forecasting.evaluation.benchmark import (
     parse_sarima_config,
     parse_validation_config,
     run_benchmark,
+    run_exogenous_model_benchmark,
     run_global_model_benchmark,
     run_global_validation_backtest,
     run_model_benchmark,
     run_models_benchmark,
     run_validation_backtest,
+    run_validation_exogenous_backtest,
     validate_comparison_perimeter,
     validate_comparison_references,
     validate_validation_window,
@@ -44,7 +47,7 @@ from forecasting.models.exponential_smoothing import SeasonalExponentialSmoothin
 from forecasting.models.holt_winters import DampedHoltWinters
 from forecasting.models.last_value import LastValueNaive
 from forecasting.models.lightgbm import GlobalLightGBM
-from forecasting.models.protocol import ForecastModel
+from forecasting.models.protocol import ExogenousForecastModel, ForecastModel
 from forecasting.models.sarima import SeasonalARIMA
 from forecasting.models.seasonal_naive import SeasonalNaive
 
@@ -1115,10 +1118,11 @@ def test_sarima_runs_with_other_models() -> None:
         assert result.scaled_scores["mase_status"].item() == "ok"
 
 
-def test_parse_sarima_config_reads_yaml(tmp_path: Path) -> None:
+@pytest.mark.parametrize("use_holidays", [False, True])
+def test_parse_sarima_config_reads_yaml(tmp_path: Path, use_holidays: bool) -> None:
     config_file = tmp_path / "benchmark.yaml"
     config_file.write_text(
-        """
+        f"""
 models:
   sarima:
     order: [1, 0, 0]
@@ -1127,6 +1131,7 @@ models:
     normalize: true
     optimizer: "powell"
     maxiter: 200
+    use_holidays: {str(use_holidays).lower()}
 """,
         encoding="utf-8",
     )
@@ -1140,6 +1145,7 @@ models:
     assert result.normalize is True
     assert result.optimizer == "powell"
     assert result.maxiter == 200
+    assert result.use_holidays is use_holidays
 
 
 @pytest.mark.parametrize(
@@ -1153,6 +1159,10 @@ models:
         ("normalize", "true"),
         ("optimizer", ""),
         ("maxiter", 0),
+        ("use_holidays", "false"),
+        ("use_holidays", 0),
+        ("use_holidays", 1),
+        ("use_holidays", None),
     ],
 )
 def test_parse_sarima_config_rejects_invalid_values(
@@ -1166,10 +1176,25 @@ def test_parse_sarima_config_rejects_invalid_values(
         "normalize": True,
         "optimizer": "powell",
         "maxiter": 200,
+        "use_holidays": False,
     }
     parameters[key] = value
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=key):
+        parse_sarima_config({"models": {"sarima": parameters}})
+
+
+def test_parse_sarima_config_requires_use_holidays() -> None:
+    parameters: dict[str, object] = {
+        "order": [1, 0, 0],
+        "seasonal_order": [1, 1, 1, 7],
+        "trend": "c",
+        "normalize": True,
+        "optimizer": "powell",
+        "maxiter": 200,
+    }
+
+    with pytest.raises(ValueError, match="use_holidays"):
         parse_sarima_config({"models": {"sarima": parameters}})
 
 
@@ -1427,7 +1452,8 @@ models:
         n_estimators: 200
         num_leaves: 15
         min_child_samples: 20
-        use_weekday : False
+        use_weekday : false
+        use_holidays : true
 """,
         encoding="utf-8",
     )
@@ -1438,7 +1464,8 @@ models:
     assert result.n_estimators == 200
     assert result.num_leaves == 15
     assert result.min_child_samples == 20
-    assert not result.use_weekday
+    assert result.use_weekday is False
+    assert result.use_holidays is True
 
 
 def test_parse_lightgbm_config_accepts_boundary_values() -> None:
@@ -1450,6 +1477,7 @@ def test_parse_lightgbm_config_accepts_boundary_values() -> None:
                     "num_leaves": 2,
                     "min_child_samples": 0,
                     "use_weekday": True,
+                    "use_holidays": False,
                 }
             }
         }
@@ -1459,6 +1487,7 @@ def test_parse_lightgbm_config_accepts_boundary_values() -> None:
     assert result.num_leaves == 2
     assert result.min_child_samples == 0
     assert result.use_weekday is True
+    assert result.use_holidays is False
 
 
 @pytest.mark.parametrize(
@@ -1475,6 +1504,10 @@ def test_parse_lightgbm_config_accepts_boundary_values() -> None:
         ("use_weekday", 0),
         ("use_weekday", 1),
         ("use_weekday", None),
+        ("use_holidays", 0),
+        ("use_holidays", 1),
+        ("use_holidays", None),
+        ("use_holidays", "false"),
     ],
 )
 def test_parse_lightgbm_config_rejects_invalid_values(
@@ -1486,6 +1519,7 @@ def test_parse_lightgbm_config_rejects_invalid_values(
         "num_leaves": 15,
         "min_child_samples": 20,
         "use_weekday": False,
+        "use_holidays": False,
     }
     parameters[key] = value
 
@@ -1494,7 +1528,7 @@ def test_parse_lightgbm_config_rejects_invalid_values(
 
 
 @pytest.mark.parametrize(
-    "missing", ["n_estimators", "num_leaves", "min_child_samples", "use_weekday"]
+    "missing", ["n_estimators", "num_leaves", "min_child_samples", "use_weekday", "use_holidays"]
 )
 def test_parse_lightgbm_config_requires_each_parameter(missing: str) -> None:
     parameters: dict[str, object] = {
@@ -1502,6 +1536,7 @@ def test_parse_lightgbm_config_requires_each_parameter(missing: str) -> None:
         "num_leaves": 15,
         "min_child_samples": 20,
         "use_weekday": False,
+        "use_holidays": False,
     }
     del parameters[missing]
 
@@ -1524,3 +1559,295 @@ def test_parse_lightgbm_config_rejects_invalid_sections(
 ) -> None:
     with pytest.raises(ValueError):
         parse_lightgbm_config(config)
+
+
+def test_validation_exogenous_backtest_filters_and_passes_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config: dict[str, object] = {
+        "validation": {
+            "train_start": "2026-03-16",
+            "initial_train_days": 8,
+            "first_cutoff": "2026-03-23",
+            "last_cutoff": "2026-03-23",
+            "horizon_days": 1,
+            "step_days": 1,
+            "test_start": "2026-03-25",
+        }
+    }
+    validation = parse_validation_config(config)
+
+    data = pl.DataFrame(
+        {
+            "series_id": ["A"] * 6,
+            "timestamp": [datetime(2026, 3, day) for day in (15, 16, 23, 24, 25, 26)],
+            "y": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        }
+    )
+
+    def make_model() -> ExogenousForecastModel:
+        raise AssertionError("The fake backtest should not create a model")
+
+    def provider(dates: pl.Series) -> NDArray[np.float64]:
+        return np.zeros(len(dates), dtype=np.float64)
+
+    expected = (
+        pl.DataFrame({"report": [1]}),
+        pl.DataFrame({"forecast": [2]}),
+        pl.DataFrame({"reference": [3]}),
+    )
+    called: list[bool] = []
+
+    def fake_backtest(
+        filtered_data: pl.DataFrame,
+        cutoffs: list[datetime],
+        model_factory: Callable[[], ExogenousForecastModel],
+        horizon: int,
+        season_length: int = 7,
+        *,
+        exog_provider: Callable[[pl.Series], NDArray[np.float64]],
+        initial_train_days: int,
+    ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+        called.append(True)
+
+        assert filtered_data["timestamp"].to_list() == [
+            datetime(2026, 3, 16),
+            datetime(2026, 3, 23),
+            datetime(2026, 3, 24),
+        ]
+        assert cutoffs == [datetime(2026, 3, 23)]
+        assert model_factory is make_model
+        assert exog_provider is provider
+        assert horizon == 1
+        assert initial_train_days == 8
+
+        return expected
+
+    monkeypatch.setattr(benchmark_module, "run_exogenous_backtest", fake_backtest)
+
+    result = run_validation_exogenous_backtest(
+        data,
+        validation,
+        make_model,
+        exog_provider=provider,
+    )
+
+    assert called == [True]
+    assert all(actual is wanted for actual, wanted in zip(result, expected, strict=True))
+
+
+def test_run_exogenous_model_benchmark() -> None:
+    config: dict[str, object] = {
+        "validation": {
+            "train_start": "2026-03-16",
+            "initial_train_days": 8,
+            "first_cutoff": "2026-03-23",
+            "last_cutoff": "2026-03-23",
+            "horizon_days": 1,
+            "step_days": 1,
+            "test_start": "2026-03-25",
+        }
+    }
+    validation = parse_validation_config(config)
+
+    data = pl.DataFrame(
+        {
+            "series_id": ["A"] * 11,
+            "timestamp": [datetime(2026, 3, day) for day in range(15, 26)],
+            "y": [99.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 50.0, 100.0],
+        }
+    )
+
+    train_records: list[tuple[list[float], list[float]]] = []
+    future_records: list[list[float]] = []
+
+    class FakeModel:
+        def fit(
+            self,
+            train: NDArray[np.float64],
+            *,
+            exog: NDArray[np.float64],
+        ) -> None:
+            train_records.append((train.tolist(), exog.tolist()))
+
+        def predict(
+            self,
+            horizon: int,
+            *,
+            exog: NDArray[np.float64],
+        ) -> NDArray[np.float64]:
+            future_records.append(exog.tolist())
+            return np.full(horizon, 8.0, dtype=np.float64)
+
+    def provider(dates: pl.Series) -> NDArray[np.float64]:
+        return np.array(
+            [float(date.day % 2 == 0) for date in dates.to_list()],
+            dtype=np.float64,
+        )
+
+    result = run_exogenous_model_benchmark(
+        data,
+        validation,
+        FakeModel,
+        exog_provider=provider,
+    )
+
+    assert result.reports["eligible"].item() is True
+    assert train_records == [
+        ([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0])
+    ]
+    assert future_records == [[1.0]]
+    assert result.forecasts["y_pred"].item() == 8.0
+    assert result.evaluation["y_true"].item() == 50.0
+    assert result.wape_scores["wape"].item() == pytest.approx(0.84)
+    assert result.scaled_scores["mase"].item() == pytest.approx(6.0)
+    assert result.scaled_scores["rmsse"].item() == pytest.approx(6.0)
+
+
+def test_run_models_benchmark_combines_exogenous_models() -> None:
+    config: dict[str, object] = {
+        "validation": {
+            "train_start": "2026-03-16",
+            "initial_train_days": 8,
+            "first_cutoff": "2026-03-23",
+            "last_cutoff": "2026-03-23",
+            "horizon_days": 1,
+            "step_days": 1,
+            "test_start": "2026-03-25",
+        }
+    }
+    validation = parse_validation_config(config)
+    data = pl.DataFrame(
+        {
+            "series_id": ["A"] * 9,
+            "timestamp": [datetime(2026, 3, day) for day in range(16, 25)],
+            "y": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 50.0],
+        }
+    )
+
+    received: list[list[float]] = []
+
+    class FakeExogenousModel:
+        def fit(
+            self,
+            train: NDArray[np.float64],
+            *,
+            exog: NDArray[np.float64],
+        ) -> None:
+            received.append(exog.tolist())
+
+        def predict(
+            self,
+            horizon: int,
+            *,
+            exog: NDArray[np.float64],
+        ) -> NDArray[np.float64]:
+            received.append(exog.tolist())
+            return np.full(horizon, 8.0, dtype=np.float64)
+
+    class FakeGlobalModel:
+        def fit(self, train: pl.DataFrame, horizon: int) -> None:
+            pass
+
+        def predict(self) -> pl.DataFrame:
+            return pl.DataFrame(
+                {
+                    "series_id": ["A"],
+                    "timestamp": [datetime(2026, 3, 24)],
+                    "y_pred": [8.0],
+                }
+            )
+
+    def provider(dates: pl.Series) -> NDArray[np.float64]:
+        return np.ones(len(dates), dtype=np.float64)
+
+    results = run_models_benchmark(
+        data,
+        validation,
+        models={"local": LastValueNaive},
+        global_models={"global": FakeGlobalModel},
+        exogenous_models={"exog": (FakeExogenousModel, provider)},
+    )
+
+    assert set(results) == {"local", "global", "exog"}
+    assert received == [[1.0] * 8, [1.0]]
+    assert results["exog"].evaluation["y_true"].item() == 50.0
+    assert results["exog"].wape_scores["wape"].item() == pytest.approx(0.84)
+
+    with pytest.raises(ValueError, match="Duplicate model names"):
+        run_models_benchmark(
+            pl.DataFrame(),
+            validation,
+            models={"same": LastValueNaive},
+            exogenous_models={"same": (FakeExogenousModel, provider)},
+        )
+
+    with pytest.raises(ValueError, match="Duplicate model names"):
+        run_models_benchmark(
+            pl.DataFrame(),
+            validation,
+            models={},
+            global_models={"same": FakeGlobalModel},
+            exogenous_models={"same": (FakeExogenousModel, provider)},
+        )
+
+
+def test_run_benchmark_accepts_exogenous_models() -> None:
+    config = parse_benchmark_config(
+        {
+            "experiment": {"name": "test-exogenous"},
+            "data": {"input_path": "data.parquet"},
+            "validation": {
+                "train_start": "2026-03-16",
+                "initial_train_days": 8,
+                "first_cutoff": "2026-03-23",
+                "last_cutoff": "2026-03-23",
+                "horizon_days": 1,
+                "step_days": 1,
+                "test_start": "2026-03-25",
+            },
+        }
+    )
+    data = pl.DataFrame(
+        {
+            "series_id": ["A"] * 9,
+            "timestamp": [datetime(2026, 3, day) for day in range(16, 25)],
+            "y": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 50.0],
+        }
+    )
+
+    received: list[list[float]] = []
+
+    class FakeExogenousModel:
+        def fit(
+            self,
+            train: NDArray[np.float64],
+            *,
+            exog: NDArray[np.float64],
+        ) -> None:
+            received.append(exog.tolist())
+
+        def predict(
+            self,
+            horizon: int,
+            *,
+            exog: NDArray[np.float64],
+        ) -> NDArray[np.float64]:
+            received.append(exog.tolist())
+            return np.full(horizon, 8.0, dtype=np.float64)
+
+    def provider(dates: pl.Series) -> NDArray[np.float64]:
+        return np.ones(len(dates), dtype=np.float64)
+
+    returned_config, results = run_benchmark(
+        config,
+        data,
+        models={"local": LastValueNaive},
+        exogenous_models={"exog": (FakeExogenousModel, provider)},
+    )
+
+    assert returned_config == config
+    assert set(results) == {"local", "exog"}
+    assert received == [[1.0] * 8, [1.0]]
+    assert results["exog"].evaluation["y_true"].item() == 50.0
+    assert results["exog"].wape_scores["wape"].item() == pytest.approx(0.84)

@@ -3,8 +3,10 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import yaml
+from numpy.typing import NDArray
 
 from forecasting.data.schema import validate_series
 from forecasting.evaluation.backtest import (
@@ -12,9 +14,10 @@ from forecasting.evaluation.backtest import (
     evaluate_scaled_metrics_by_series,
     evaluate_wape_by_series,
     run_backtest,
+    run_exogenous_backtest,
     run_global_backtest,
 )
-from forecasting.models.protocol import ForecastModel, GlobalForecastModel
+from forecasting.models.protocol import ExogenousForecastModel, ForecastModel, GlobalForecastModel
 
 
 def load_benchmark_config(path: Path) -> dict[str, object]:
@@ -249,7 +252,7 @@ class BenchmarkConfig:
 
 
 def parse_benchmark_config(config: dict[str, object]) -> BenchmarkConfig:
-    """Parse and validate the benchmark configuration."""
+    """Parse and validate the benchmarkider configuration."""
 
     experience = get_experiment_name(config)
     input_path = get_data_input_path(config)
@@ -311,6 +314,32 @@ def run_validation_backtest(
     )
 
 
+def run_validation_exogenous_backtest(
+    data: pl.DataFrame,
+    validation: ValidationConfig,
+    model_factory: Callable[[], ExogenousForecastModel],
+    *,
+    exog_provider: Callable[[pl.Series], NDArray[np.float64]],
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    """Run an exogenous model on the configured validation period."""
+    filtered_data = get_validation_data(
+        data,
+        validation.train_start,
+        validation.test_start,
+    )
+
+    cutoffs = cutoffs_to_datetimes(validation.cutoffs)
+
+    return run_exogenous_backtest(
+        filtered_data,
+        cutoffs,
+        model_factory,
+        horizon=validation.horizon_days,
+        exog_provider=exog_provider,
+        initial_train_days=validation.initial_train_days,
+    )
+
+
 def evaluate_validation_forecasts(
     data: pl.DataFrame,
     validation: ValidationConfig,
@@ -357,15 +386,48 @@ def run_model_benchmark(
     )
 
 
+def run_exogenous_model_benchmark(
+    data: pl.DataFrame,
+    validation: ValidationConfig,
+    model_factory: Callable[[], ExogenousForecastModel],
+    *,
+    exog_provider: Callable[[pl.Series], NDArray[np.float64]],
+) -> ModelBenchmarkResult:
+    """Run and evaluate one local model with an exogenous variable."""
+    reports, forecasts, references = run_validation_exogenous_backtest(
+        data, validation, model_factory, exog_provider=exog_provider
+    )
+
+    evaluation, wape_scores, scaled_scores = evaluate_validation_forecasts(
+        data, validation, forecasts, references
+    )
+
+    return ModelBenchmarkResult(
+        reports, forecasts, references, evaluation, wape_scores, scaled_scores
+    )
+
+
 def run_benchmark(
     benchmark_config: BenchmarkConfig,
     data: pl.DataFrame,
     models: dict[str, Callable[[], ForecastModel]],
     *,
     global_models: dict[str, Callable[[], GlobalForecastModel]] | None = None,
+    exogenous_models: dict[
+        str,
+        tuple[
+            Callable[[], ExogenousForecastModel],
+            Callable[[pl.Series], NDArray[np.float64]],
+        ],
+    ]
+    | None = None,
 ) -> tuple[BenchmarkConfig, dict[str, ModelBenchmarkResult]]:
     benchmark = run_models_benchmark(
-        data, benchmark_config.validation, models, global_models=global_models
+        data,
+        benchmark_config.validation,
+        models,
+        global_models=global_models,
+        exogenous_models=exogenous_models,
     )
     return benchmark_config, benchmark
 
@@ -429,6 +491,7 @@ class SARIMAConfig:
     normalize: bool
     optimizer: str
     maxiter: int
+    use_holidays: bool
 
 
 def parse_sarima_config(config: dict[str, object]) -> SARIMAConfig:
@@ -494,6 +557,10 @@ def parse_sarima_config(config: dict[str, object]) -> SARIMAConfig:
 
     maxiter = get_positive_int(sarima, "maxiter")
 
+    use_holidays = sarima.get("use_holidays")
+    if not isinstance(use_holidays, bool):
+        raise ValueError("use_holidays must be a boolean")
+
     return SARIMAConfig(
         order=(order[0], order[1], order[2]),
         seasonal_order=(seasonal[0], seasonal[1], seasonal[2], seasonal[3]),
@@ -501,6 +568,7 @@ def parse_sarima_config(config: dict[str, object]) -> SARIMAConfig:
         normalize=normalize,
         optimizer=optimizer,
         maxiter=maxiter,
+        use_holidays=use_holidays,
     )
 
 
@@ -553,11 +621,27 @@ def run_models_benchmark(
     models: dict[str, Callable[[], ForecastModel]],
     *,
     global_models: dict[str, Callable[[], GlobalForecastModel]] | None = None,
+    exogenous_models: dict[
+        str,
+        tuple[
+            Callable[[], ExogenousForecastModel],
+            Callable[[pl.Series], NDArray[np.float64]],
+        ],
+    ]
+    | None = None,
 ) -> dict[str, ModelBenchmarkResult]:
-    if global_models is not None:
-        duplicates = set(models) & set(global_models)
-        if duplicates:
-            raise ValueError(f"Duplicate model names: {duplicates}")
+    local_names = set(models)
+    global_names = set(global_models) if global_models is not None else set()
+    exogenous_names = set(exogenous_models) if exogenous_models is not None else set()
+
+    duplicates = (
+        (local_names & global_names)
+        | (local_names & exogenous_names)
+        | (global_names & exogenous_names)
+    )
+
+    if duplicates:
+        raise ValueError(f"Duplicate model names: {duplicates}")
 
     results: dict[str, ModelBenchmarkResult] = {}
     for name, factory in models.items():
@@ -566,6 +650,15 @@ def run_models_benchmark(
     if global_models:
         for name, global_factory in global_models.items():
             results[name] = run_global_model_benchmark(data, validation, global_factory)
+
+    if exogenous_models:
+        for name, (exogenous_factory, provider) in exogenous_models.items():
+            results[name] = run_exogenous_model_benchmark(
+                data,
+                validation,
+                exogenous_factory,
+                exog_provider=provider,
+            )
 
     evaluations: dict[str, pl.DataFrame] = {}
     references: dict[str, pl.DataFrame] = {}
@@ -585,6 +678,7 @@ class LightGBMConfig:
     num_leaves: int
     min_child_samples: int
     use_weekday: bool
+    use_holidays: bool
 
 
 def parse_lightgbm_config(config: dict[str, object]) -> LightGBMConfig:
@@ -621,10 +715,14 @@ def parse_lightgbm_config(config: dict[str, object]) -> LightGBMConfig:
     use_weekday = lgbm.get("use_weekday")
     if not isinstance(use_weekday, bool):
         raise ValueError("use_weekday must be a boolean")
+    use_holidays = lgbm.get("use_holidays")
+    if not isinstance(use_holidays, bool):
+        raise ValueError("use_holidays must be a boolean")
 
     return LightGBMConfig(
         n_estimators=n_estimators,
         num_leaves=num_leaves,
         min_child_samples=min_child_samples,
         use_weekday=use_weekday,
+        use_holidays=use_holidays,
     )

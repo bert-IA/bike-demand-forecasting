@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 
 import numpy as np
 import polars as pl
+from numpy.typing import NDArray
 
 from forecasting.config import INITIAL_TRAIN_DAYS, MAX_FILLABLE_GAP_DAYS, SEASON_LENGTH_DAYS
 from forecasting.data.prepare_series import (
@@ -16,7 +17,7 @@ from forecasting.evaluation.metrics import (
     seasonal_naive_reference,
     wape,
 )
-from forecasting.models.protocol import ForecastModel, GlobalForecastModel
+from forecasting.models.protocol import ExogenousForecastModel, ForecastModel, GlobalForecastModel
 
 
 @dataclass(frozen=True)
@@ -231,6 +232,69 @@ def run_cutoff(
     return report, forecasts, references
 
 
+def run_exogenous_cutoff(
+    data: pl.DataFrame,
+    cutoff: datetime,
+    model_factory: Callable[[], ExogenousForecastModel],
+    *,
+    exog_provider: Callable[[pl.Series], NDArray[np.float64]],
+    horizon: int,
+    season_length: int = SEASON_LENGTH_DAYS,
+    initial_train_days: int = INITIAL_TRAIN_DAYS,
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    """Run one cutoff for local models using one exogenous variable."""
+    if horizon < 1:
+        raise ValueError(f"horizon must be at least 1, got {horizon}")
+    if season_length < 1:
+        raise ValueError(f"season_length must be at least 1, got {season_length}")
+    report, train = prepare_training_at_cutoff(data, cutoff, initial_train_days=initial_train_days)
+    forecast_tables: list[pl.DataFrame] = []
+    references = build_seasonal_references(train, cutoff, season_length)
+    future = pl.DataFrame(
+        {"timestamp": [cutoff + timedelta(days=day) for day in range(1, horizon + 1)]}
+    )
+    future_exog = exog_provider(future["timestamp"])
+    for current_id in train["series_id"].unique():
+        series_train = train.filter(pl.col("series_id") == current_id).sort("timestamp")
+        train_exog = exog_provider(series_train["timestamp"])
+        y_train = series_train["y"].to_numpy()
+        model = model_factory()
+        model.fit(y_train, exog=train_exog)
+        predictions = model.predict(horizon, exog=future_exog)
+
+        if predictions.ndim != 1:
+            raise ValueError(f"predictions must be 1-D, got {predictions.ndim}")
+        if len(predictions) != horizon:
+            raise ValueError(f"expected {horizon} predictions, got {len(predictions)}")
+        if not np.isfinite(predictions).all():
+            raise ValueError("predictions contain non finite values")
+
+        forecast_dates = [cutoff + timedelta(days=day) for day in range(1, horizon + 1)]
+        series_predictions = pl.DataFrame(
+            {
+                "series_id": [current_id] * horizon,
+                "cutoff": [cutoff] * horizon,
+                "timestamp": forecast_dates,
+                "y_pred": predictions,
+            }
+        )
+        forecast_tables.append(series_predictions)
+
+    if forecast_tables:
+        forecasts = pl.concat(forecast_tables)
+    else:
+        forecasts = pl.DataFrame(
+            schema={
+                "series_id": pl.String,
+                "cutoff": pl.Datetime("us"),
+                "timestamp": pl.Datetime("us"),
+                "y_pred": pl.Float64,
+            }
+        )
+
+    return report, forecasts, references
+
+
 def run_global_cutoff(
     data: pl.DataFrame,
     cutoff: datetime,
@@ -327,6 +391,44 @@ def run_backtest(
             data,
             cutoff,
             model_factory,
+            horizon=horizon,
+            season_length=season_length,
+            initial_train_days=initial_train_days,
+        )
+        report = report.with_columns(cutoff=pl.lit(cutoff))
+        reports.append(report)
+        forecasts.append(forecast)
+        references.append(reference)
+    all_reports = pl.concat(reports)
+    all_forecasts = pl.concat(forecasts)
+    all_references = pl.concat(references)
+    return all_reports, all_forecasts, all_references
+
+
+def run_exogenous_backtest(
+    data: pl.DataFrame,
+    cutoffs: list[datetime],
+    model_factory: Callable[[], ExogenousForecastModel],
+    horizon: int,
+    season_length: int = SEASON_LENGTH_DAYS,
+    *,
+    exog_provider: Callable[[pl.Series], NDArray[np.float64]],
+    initial_train_days: int = INITIAL_TRAIN_DAYS,
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    """Run local forecasts with an exogenous variable at each cutoff."""
+    if not cutoffs:
+        raise ValueError("cutoffs must not be empty")
+    if len(cutoffs) != len(set(cutoffs)):
+        raise ValueError("cutoffs must be unique")
+    reports: list[pl.DataFrame] = []
+    forecasts: list[pl.DataFrame] = []
+    references: list[pl.DataFrame] = []
+    for cutoff in cutoffs:
+        report, forecast, reference = run_exogenous_cutoff(
+            data,
+            cutoff,
+            model_factory,
+            exog_provider=exog_provider,
             horizon=horizon,
             season_length=season_length,
             initial_train_days=initial_train_days,
