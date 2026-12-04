@@ -2,6 +2,7 @@ import polars as pl
 from lightgbm import LGBMRegressor
 from mlforecast import MLForecast
 
+from forecasting.data.calendar_features import add_french_holidays
 from forecasting.data.prepare_series import fill_imputed_values_causally
 
 
@@ -46,6 +47,7 @@ class GlobalLightGBM:
         num_leaves: int = 31,
         min_child_samples: int = 2,
         use_weekday: bool = False,
+        use_holidays: bool = False,
     ) -> None:
         self._model = create_global_lightgbm(
             n_estimators=n_estimators,
@@ -54,6 +56,7 @@ class GlobalLightGBM:
         )
         self._horizon: int | None = None
         self._use_weekday = use_weekday
+        self._use_holidays = use_holidays
 
     def fit(self, train: pl.DataFrame, horizon: int) -> None:
         if horizon < 1:
@@ -65,6 +68,9 @@ class GlobalLightGBM:
         model_data = causal_train.select("series_id", "timestamp", "y")
         if self._use_weekday:
             model_data = model_data.with_columns(weekday=pl.col("timestamp").dt.weekday())
+        if self._use_holidays:
+            model_data = add_french_holidays(model_data)
+            model_data = model_data.with_columns(pl.col("is_holiday").cast(pl.Int8))
         self._model.fit(
             model_data,
             id_col="series_id",
@@ -79,9 +85,14 @@ class GlobalLightGBM:
         if self._horizon is None:
             raise ValueError("model must be fitted before prediction")
         predictions: pl.DataFrame
-        if self._use_weekday:
+        if self._use_weekday or self._use_holidays:
             future = self._model.make_future_dataframe(h=self._horizon)
-            future = future.with_columns(weekday=pl.col("timestamp").dt.weekday())
+            if self._use_weekday:
+                future = future.with_columns(weekday=pl.col("timestamp").dt.weekday())
+            if self._use_holidays:
+                future = add_french_holidays(future)
+                future = future.with_columns(pl.col("is_holiday").cast(pl.Int8))
+
             predictions = self._model.predict(h=self._horizon, X_df=future)
         else:
             predictions = self._model.predict(h=self._horizon)

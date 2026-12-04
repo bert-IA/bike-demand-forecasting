@@ -6,12 +6,15 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import polars as pl
 import pytest
+from numpy.typing import NDArray
 
+from forecasting.data.calendar_features import french_holiday_exog
 from forecasting.evaluation.benchmark import LightGBMConfig, SARIMAConfig
 from forecasting.models.lightgbm import GlobalLightGBM
-from forecasting.models.protocol import ForecastModel, GlobalForecastModel
+from forecasting.models.protocol import ExogenousForecastModel, ForecastModel, GlobalForecastModel
 from forecasting.models.sarima import SeasonalARIMA
 
 
@@ -26,8 +29,12 @@ def test_mean_score_handles_missing_and_invalid_values() -> None:
         mean_score(pl.Series("wape", ["invalid"]))
 
 
+@pytest.mark.parametrize("use_holidays", [False, True])
 def test_runs_save_results_in_separate_directories(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    use_holidays: bool,
 ) -> None:
     script_path = Path(__file__).resolve().parents[1] / "scripts" / "run_benchmark.py"
     main = runpy.run_path(str(script_path))["main"]
@@ -81,12 +88,14 @@ def test_runs_save_results_in_separate_directories(
         "normalize": False,
         "optimizer": "lbfgs",
         "maxiter": 123,
+        "use_holidays": use_holidays,
     }
     lightgbm_settings = {
         "n_estimators": 200,
         "num_leaves": 15,
         "min_child_samples": 20,
         "use_weekday": True,
+        "use_holidays": True,
     }
 
     def fake_capture_metadata(
@@ -101,6 +110,10 @@ def test_runs_save_results_in_separate_directories(
         models: dict[str, Callable[[], ForecastModel]],
         *,
         global_models: dict[str, Callable[[], GlobalForecastModel]],
+        exogenous_models: dict[
+            str,
+            tuple[Callable[[], ExogenousForecastModel], Callable[[pl.Series], NDArray[np.float64]]],
+        ],
     ) -> tuple[object, dict[str, SimpleNamespace]]:
         model = models["sarima"]()
         assert isinstance(model, SeasonalARIMA)
@@ -111,16 +124,31 @@ def test_runs_save_results_in_separate_directories(
         assert model.optimizer == "lbfgs"
         assert model.maxiter == 123
 
+        assert set(exogenous_models) == ({"sarima_holidays"} if use_holidays else set())
+        if use_holidays:
+            factory, provider = exogenous_models["sarima_holidays"]
+            holiday_model = factory()
+            assert isinstance(holiday_model, SeasonalARIMA)
+            assert holiday_model is not model
+            for name in ("order", "seasonal_order", "trend", "normalize", "optimizer", "maxiter"):
+                assert getattr(holiday_model, name) == getattr(model, name)
+            assert provider is french_holiday_exog
+            dates = pl.Series([datetime(2026, 1, 1), datetime(2026, 1, 2)])
+            assert provider(dates).tolist() == [1.0, 0.0]
+
         global_model = global_models["lightgbm"]()
         assert isinstance(global_model, GlobalLightGBM)
         assert global_model._use_weekday is True
+        assert global_model._use_holidays is True
 
         params = global_model._model.models["lightgbm"].get_params()
         assert params["n_estimators"] == 200
         assert params["num_leaves"] == 15
         assert params["min_child_samples"] == 20
 
-        return benchmark_config, {name: result for name in (*models, *global_models)}
+        return benchmark_config, {
+            name: result for name in (*models, *global_models, *exogenous_models)
+        }
 
     monkeypatch.setitem(
         script_globals,
@@ -145,10 +173,12 @@ def test_runs_save_results_in_separate_directories(
 
     main()
     output = capsys.readouterr().out
-    assert output.count("Valid WAPE scores: 2/3") == 10
-    assert output.count("Valid MASE scores: 2/3") == 10
-    assert output.count("Valid RMSSE scores: 1/3") == 10
-    assert output.count("complete horizons : 1") == 10
+    expected_score_count = 2 * (6 if use_holidays else 5)
+    assert output.count("Valid WAPE scores: 2/3") == expected_score_count
+    assert output.count("Valid MASE scores: 2/3") == expected_score_count
+    assert output.count("Valid RMSSE scores: 1/3") == expected_score_count
+    assert output.count("complete horizons : 1") == expected_score_count
+    assert output.count("   - sarima_holidays\n") == (2 if use_holidays else 0)
     directories = list(results_dir.iterdir())
     assert len(directories) == 2
     assert all(directory.is_dir() for directory in directories)
@@ -161,6 +191,8 @@ def test_runs_save_results_in_separate_directories(
         "sarima",
         "lightgbm",
     ]
+    if use_holidays:
+        model_names.append("sarima_holidays")
     expected_files = {"20260101_120000_metadata.json"}
     expected_files.update(
         f"20260101_120000_{model}_{kind}.parquet"
@@ -171,8 +203,12 @@ def test_runs_save_results_in_separate_directories(
         assert {file.name for file in directory.iterdir()} == expected_files
         metadata = json.loads((directory / "20260101_120000_metadata.json").read_text())
         assert metadata["marker"] == "test"
-        assert metadata["model_configs"]["sarima"] == sarima_settings
+        assert metadata["model_configs"]["sarima"] == {**sarima_settings, "use_holidays": False}
         assert metadata["model_configs"]["lightgbm"] == lightgbm_settings
+        if use_holidays:
+            assert metadata["model_configs"]["sarima_holidays"] == sarima_settings
+        else:
+            assert "sarima_holidays" not in metadata["model_configs"]
         for model in model_names:
             for kind in ("reports", "references", "evaluation"):
                 path = directory / f"20260101_120000_{model}_{kind}.parquet"
@@ -201,7 +237,11 @@ def test_missing_scores_skip_ranking_and_save_results(
         script_globals,
         "parse_lightgbm_config",
         lambda raw: LightGBMConfig(
-            n_estimators=200, num_leaves=15, min_child_samples=20, use_weekday=True
+            n_estimators=200,
+            num_leaves=15,
+            min_child_samples=20,
+            use_weekday=True,
+            use_holidays=True,
         ),
     )
 
@@ -263,6 +303,7 @@ def test_missing_scores_skip_ranking_and_save_results(
             normalize=True,
             optimizer="powell",
             maxiter=200,
+            use_holidays=False,
         ),
     )
     monkeypatch.setitem(script_globals, "load_benchmark_data", lambda root, path: None)
@@ -270,7 +311,7 @@ def test_missing_scores_skip_ranking_and_save_results(
     monkeypatch.setitem(
         script_globals,
         "run_benchmark",
-        lambda config, data, models, *, global_models: (config, results),
+        lambda config, data, models, *, global_models, exogenous_models: (config, results),
     )
 
     main()

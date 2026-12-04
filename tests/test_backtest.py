@@ -6,6 +6,7 @@ import pytest
 from numpy.typing import NDArray
 from polars.testing import assert_frame_equal
 
+from forecasting.data.calendar_features import french_holiday_exog
 from forecasting.data.prepare_series import compute_quality
 from forecasting.evaluation.backtest import (
     Fold,
@@ -18,11 +19,13 @@ from forecasting.evaluation.backtest import (
     rolling_origin_folds,
     run_backtest,
     run_cutoff,
+    run_exogenous_backtest,
+    run_exogenous_cutoff,
     run_global_backtest,
     run_global_cutoff,
     summarize_at_cutoff,
 )
-from forecasting.models.protocol import ForecastModel, GlobalForecastModel
+from forecasting.models.protocol import ExogenousForecastModel, ForecastModel, GlobalForecastModel
 
 
 def test_rolling_origin_folds_hand_computed() -> None:
@@ -2303,4 +2306,220 @@ def test_run_global_backtest_rejects_empty_or_duplicate_cutoffs(
             cutoffs,
             make_model,
             horizon=2,
+        )
+
+
+def test_run_exogenous_cutoff_aligns_per_series() -> None:
+    cutoff = datetime(2026, 12, 30)
+    start = cutoff - timedelta(days=209)
+
+    dates_a = [start + timedelta(days=day) for day in range(210)]
+    dates_b = dates_a[10:]
+
+    data = pl.DataFrame(
+        {
+            "series_id": ["A"] * len(dates_a) + ["B"] * len(dates_b),
+            "timestamp": dates_a + dates_b,
+            "y": (
+                [float(day + 1) for day in range(len(dates_a))]
+                + [float(day + 1001) for day in range(len(dates_b))]
+            ),
+        }
+    ).reverse()
+
+    marked_dates = {
+        datetime(2026, 6, 8),
+        datetime(2026, 7, 14),
+        datetime(2026, 12, 25),
+        datetime(2027, 1, 1),
+    }
+
+    def provider(dates: pl.Series) -> NDArray[np.float64]:
+        return np.array(
+            [float(date in marked_dates) for date in dates.to_list()],
+            dtype=np.float64,
+        )
+
+    received: list[tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]] = []
+
+    class RecordingModel:
+        def fit(
+            self,
+            train: NDArray[np.float64],
+            *,
+            exog: NDArray[np.float64],
+        ) -> None:
+            self.train = train.copy()
+            self.train_exog = exog.copy()
+
+        def predict(
+            self,
+            horizon: int,
+            *,
+            exog: NDArray[np.float64],
+        ) -> NDArray[np.float64]:
+            received.append((self.train, self.train_exog, exog.copy()))
+            return np.zeros(horizon, dtype=np.float64)
+
+    report, forecasts, references = run_exogenous_cutoff(
+        data,
+        cutoff,
+        RecordingModel,
+        exog_provider=provider,
+        horizon=3,
+        initial_train_days=180,
+    )
+
+    assert report["eligible"].sum() == 2
+    assert references.height == 2
+    assert len(received) == 2
+
+    received_by_start = {
+        train[0]: (train, train_exog, future_exog) for train, train_exog, future_exog in received
+    }
+    assert set(received_by_start) == {1.0, 1001.0}
+
+    expected_a = np.zeros(210)
+    expected_a[[4, 40, 204]] = 1.0
+
+    expected_b = np.zeros(200)
+    expected_b[[30, 194]] = 1.0
+
+    for base, length, expected in (
+        (1.0, 210, expected_a),
+        (1001.0, 200, expected_b),
+    ):
+        train, train_exog, future_exog = received_by_start[base]
+
+        np.testing.assert_array_equal(train, np.arange(base, base + length))
+        np.testing.assert_array_equal(train_exog, expected)
+        np.testing.assert_array_equal(future_exog, [0.0, 1.0, 0.0])
+
+    assert forecasts.sort("series_id", "timestamp").select("series_id", "timestamp").rows() == [
+        (series, cutoff + timedelta(days=day)) for series in ("A", "B") for day in range(1, 4)
+    ]
+
+
+def test_run_exogenous_cutoff_handles_no_eligible_series() -> None:
+    cutoff = datetime(2026, 12, 30)
+    data = pl.DataFrame(
+        {
+            "series_id": ["A"] * 10,
+            "timestamp": [cutoff - timedelta(days=9 - day) for day in range(10)],
+            "y": [float(day + 1) for day in range(10)],
+        }
+    )
+
+    def factory() -> ExogenousForecastModel:
+        raise AssertionError("No model should be created")
+
+    def provider(dates: pl.Series) -> NDArray[np.float64]:
+        return np.zeros(len(dates), dtype=np.float64)
+
+    report, forecasts, references = run_exogenous_cutoff(
+        data,
+        cutoff,
+        factory,
+        exog_provider=provider,
+        horizon=3,
+        initial_train_days=180,
+    )
+
+    assert report["eligible"].to_list() == [False]
+    assert forecasts.is_empty()
+    assert forecasts.columns == ["series_id", "cutoff", "timestamp", "y_pred"]
+    assert references.is_empty()
+
+
+def test_run_exogenous_backtest_combines_cutoffs() -> None:
+    first = datetime(2026, 12, 30)
+    second = datetime(2027, 1, 1)
+    start = first - timedelta(days=179)
+
+    dates = [start + timedelta(days=day) for day in range(182)]
+    data = pl.DataFrame(
+        {
+            "series_id": ["A"] * 182,
+            "timestamp": dates,
+            "y": [float(day + 1) for day in range(182)],
+        }
+    )
+
+    class RecordingModel:
+        def fit(
+            self,
+            train: NDArray[np.float64],
+            *,
+            exog: NDArray[np.float64],
+        ) -> None:
+            self.train = train.copy()
+            self.train_exog = exog.copy()
+
+        def predict(
+            self,
+            horizon: int,
+            *,
+            exog: NDArray[np.float64],
+        ) -> NDArray[np.float64]:
+            self.future_exog = exog.copy()
+            return np.full(horizon, self.train[-1], dtype=np.float64)
+
+    models: list[RecordingModel] = []
+
+    def make_model() -> RecordingModel:
+        model = RecordingModel()
+        models.append(model)
+        return model
+
+    reports, forecasts, references = run_exogenous_backtest(
+        data,
+        [first, second],
+        make_model,
+        horizon=2,
+        exog_provider=french_holiday_exog,
+    )
+
+    assert reports.sort("cutoff").select("cutoff", "eligible").rows() == [
+        (first, True),
+        (second, True),
+    ]
+    assert references.sort("cutoff")["cutoff"].to_list() == [first, second]
+
+    assert len(models) == 2
+    assert models[0] is not models[1]
+    assert len(models[0].train) == 180
+    assert len(models[1].train) == 182
+
+    np.testing.assert_array_equal(models[0].future_exog, [0.0, 1.0])
+    np.testing.assert_array_equal(models[1].future_exog, [0.0, 0.0])
+    assert models[1].train_exog[-1] == 1.0
+
+    assert forecasts.sort("cutoff", "timestamp").select("cutoff", "timestamp", "y_pred").rows() == [
+        (first, datetime(2026, 12, 31), 180.0),
+        (first, datetime(2027, 1, 1), 180.0),
+        (second, datetime(2027, 1, 2), 182.0),
+        (second, datetime(2027, 1, 3), 182.0),
+    ]
+
+
+@pytest.mark.parametrize(
+    "cutoffs",
+    [
+        [],
+        [datetime(2026, 1, 1), datetime(2026, 1, 1)],
+    ],
+)
+def test_run_exogenous_backtest_rejects_invalid_cutoffs(
+    cutoffs: list[datetime],
+) -> None:
+    def make_model() -> ExogenousForecastModel:
+        raise AssertionError("A model should not be created")
+
+    with pytest.raises(ValueError, match="cutoffs"):
+        run_exogenous_backtest(
+            pl.DataFrame(),
+            cutoffs,
+            make_model,
+            horizon=2,
+            exog_provider=french_holiday_exog,
         )

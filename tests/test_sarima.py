@@ -8,7 +8,8 @@ from numpy.typing import NDArray
 from statsmodels.tools.sm_exceptions import ConvergenceWarning  # type: ignore[import-untyped]
 from statsmodels.tsa.statespace.sarimax import SARIMAX  # type: ignore[import-untyped]
 
-from forecasting.evaluation.backtest import run_cutoff
+from forecasting.data.calendar_features import french_holiday_exog
+from forecasting.evaluation.backtest import run_cutoff, run_exogenous_cutoff
 from forecasting.models.sarima import SeasonalARIMA
 
 
@@ -265,9 +266,166 @@ def test_sarima_passes_configured_parameters_to_statsmodels(
         "order": (0, 0, 1),
         "seasonal_order": (1, 1, 1, 7),
         "trend": "n",
+        "exog": None,
     }
     assert captured["fit"] == {
         "disp": False,
         "maxiter": 50,
         "method": "powell",
     }
+
+
+def test_sarima_with_exog_matches_statsmodels(
+    synthetic_train: NDArray[np.float64],
+) -> None:
+    train_exog = np.zeros(len(synthetic_train), dtype=np.float64)
+    train_exog[[12, 41, 90, 150, 195]] = 1.0
+
+    future_exog = np.zeros(14, dtype=np.float64)
+    future_exog[3] = 1.0
+    scale = np.abs(synthetic_train).max()
+
+    model = SeasonalARIMA(normalize=True)
+    model.fit(synthetic_train, exog=train_exog)
+    predictions = model.predict(14, exog=future_exog)
+
+    expected = (
+        SARIMAX(
+            synthetic_train / scale,
+            exog=train_exog,
+            order=(1, 0, 0),
+            seasonal_order=(1, 0, 0, 7),
+            trend="c",
+        )
+        .fit(disp=False, maxiter=200)
+        .forecast(steps=14, exog=future_exog)
+        * scale
+    )
+
+    np.testing.assert_allclose(predictions, expected)
+
+
+@pytest.mark.parametrize(
+    "exog",
+    [
+        np.zeros(209),
+        (np.arange(210) % 31 == 0).astype(np.float64).reshape(-1, 1),
+        np.full(210, np.nan),
+        np.full(210, np.inf),
+    ],
+)
+def test_fit_rejects_invalid_exog(
+    synthetic_train: NDArray[np.float64],
+    exog: NDArray[np.float64],
+) -> None:
+    with pytest.raises(ValueError, match="exog"):
+        SeasonalARIMA().fit(synthetic_train, exog=exog)
+
+
+@pytest.fixture
+def sarima_with_exog(
+    synthetic_train: NDArray[np.float64],
+) -> SeasonalARIMA:
+    train_exog = np.zeros(len(synthetic_train), dtype=np.float64)
+    train_exog[[12, 41, 90, 150, 195]] = 1.0
+
+    model = SeasonalARIMA()
+    model.fit(synthetic_train, exog=train_exog)
+    return model
+
+
+@pytest.mark.parametrize(
+    "exog",
+    [
+        np.zeros(13),
+        np.zeros((14, 1)),
+        np.full(14, np.nan),
+        np.full(14, np.inf),
+    ],
+)
+def test_predict_rejects_invalid_exog(
+    sarima_with_exog: SeasonalARIMA,
+    exog: NDArray[np.float64],
+) -> None:
+    with pytest.raises(ValueError, match="exog"):
+        sarima_with_exog.predict(14, exog=exog)
+
+
+def test_predict_requires_exog_when_fitted_with_exog(
+    sarima_with_exog: SeasonalARIMA,
+) -> None:
+    with pytest.raises(ValueError, match="exog"):
+        sarima_with_exog.predict(14)
+
+
+def test_predict_rejects_exog_when_fitted_without_exog(
+    synthetic_train: NDArray[np.float64],
+) -> None:
+    model = SeasonalARIMA()
+    model.fit(synthetic_train)
+
+    with pytest.raises(ValueError, match="exog"):
+        model.predict(14, exog=np.zeros(14))
+
+
+def test_sarima_with_holidays_runs_at_cutoff(
+    synthetic_train: NDArray[np.float64],
+) -> None:
+    cutoff = datetime(2026, 12, 30)
+    start = cutoff - timedelta(days=209)
+    dates = [start + timedelta(days=day) for day in range(210)]
+
+    data = pl.DataFrame(
+        {
+            "series_id": ["A"] * 210,
+            "timestamp": dates,
+            "y": synthetic_train,
+        }
+    )
+
+    report, forecasts, references = run_exogenous_cutoff(
+        data,
+        cutoff,
+        lambda: SeasonalARIMA(normalize=True),
+        exog_provider=french_holiday_exog,
+        horizon=3,
+    )
+
+    holidays = {
+        datetime(2026, 7, 14),
+        datetime(2026, 8, 15),
+        datetime(2026, 11, 1),
+        datetime(2026, 11, 11),
+        datetime(2026, 12, 25),
+    }
+    train_exog = np.array(
+        [float(date in holidays) for date in dates],
+        dtype=np.float64,
+    )
+    future_exog = np.array([0.0, 1.0, 0.0])
+    scale = np.abs(synthetic_train).max()
+
+    expected = (
+        SARIMAX(
+            synthetic_train / scale,
+            exog=train_exog,
+            order=(1, 0, 0),
+            seasonal_order=(1, 0, 0, 7),
+            trend="c",
+        )
+        .fit(disp=False, maxiter=200, method="lbfgs")
+        .forecast(steps=3, exog=future_exog)
+        * scale
+    )
+
+    assert report["eligible"].to_list() == [True]
+    assert references.height == 1
+    assert forecasts.sort("timestamp")["timestamp"].to_list() == [
+        datetime(2026, 12, 31),
+        datetime(2027, 1, 1),
+        datetime(2027, 1, 2),
+    ]
+    np.testing.assert_allclose(
+        forecasts.sort("timestamp")["y_pred"].to_numpy(),
+        expected,
+    )

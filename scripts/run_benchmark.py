@@ -19,8 +19,11 @@ from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
+import numpy as np
 import polars as pl
+from numpy.typing import NDArray
 
+from forecasting.data.calendar_features import french_holiday_exog
 from forecasting.evaluation.benchmark import (
     load_benchmark_config,
     load_benchmark_data,
@@ -33,7 +36,7 @@ from forecasting.evaluation.tracing import capture_metadata, save_metadata
 from forecasting.models.exponential_smoothing import SeasonalExponentialSmoothing
 from forecasting.models.last_value import LastValueNaive
 from forecasting.models.lightgbm import GlobalLightGBM
-from forecasting.models.protocol import ForecastModel, GlobalForecastModel
+from forecasting.models.protocol import ExogenousForecastModel, ForecastModel, GlobalForecastModel
 from forecasting.models.sarima import SeasonalARIMA
 from forecasting.models.seasonal_naive import SeasonalNaive
 
@@ -70,6 +73,27 @@ def main() -> None:
     lgbm_config = parse_lightgbm_config(config_load)
     data = load_benchmark_data(project_root, benchmark_config.input_path)
 
+    exogenous_models: dict[
+        str,
+        tuple[
+            Callable[[], ExogenousForecastModel],
+            Callable[[pl.Series], NDArray[np.float64]],
+        ],
+    ] = {}
+
+    if sarima_config.use_holidays:
+        exogenous_models["sarima_holidays"] = (
+            lambda: SeasonalARIMA(
+                order=sarima_config.order,
+                seasonal_order=sarima_config.seasonal_order,
+                trend=sarima_config.trend,
+                normalize=sarima_config.normalize,
+                optimizer=sarima_config.optimizer,
+                maxiter=sarima_config.maxiter,
+            ),
+            french_holiday_exog,
+        )
+
     # 2. Define baseline models
     models: dict[str, Callable[[], ForecastModel]] = {
         "last_value": LastValueNaive,
@@ -92,23 +116,31 @@ def main() -> None:
             num_leaves=lgbm_config.num_leaves,
             min_child_samples=lgbm_config.min_child_samples,
             use_weekday=lgbm_config.use_weekday,
+            use_holidays=lgbm_config.use_holidays,
         ),
     }
 
     print("🤖 Models to benchmark:")
-    for name in (*models, *global_models):
+    for name in (*models, *global_models, *exogenous_models):
         print(f"   - {name}")
     print()
 
+    model_configs: dict[str, dict[str, object]] = {
+        "sarima": {**asdict(sarima_config), "use_holidays": False},
+        "lightgbm": asdict(lgbm_config),
+    }
+
+    if "sarima_holidays" in exogenous_models:
+        model_configs["sarima_holidays"] = {
+            **asdict(sarima_config),
+            "use_holidays": True,
+        }
     metadata = capture_metadata(
         config_path,
         project_root / benchmark_config.input_path,
         data,
         project_root,
-        model_configs={
-            "sarima": asdict(sarima_config),
-            "lightgbm": asdict(lgbm_config),
-        },
+        model_configs=model_configs,
     )
 
     # 3. Run the benchmark
@@ -116,7 +148,11 @@ def main() -> None:
     start_time = datetime.now()
 
     config_returned, results = run_benchmark(
-        benchmark_config, data, models, global_models=global_models
+        benchmark_config,
+        data,
+        models,
+        global_models=global_models,
+        exogenous_models=exogenous_models,
     )
 
     elapsed = datetime.now() - start_time

@@ -198,3 +198,94 @@ def test_global_model_aligns_weekday_with_target_dates(
             assert features["weekday"].to_list() == [expected, expected]
         else:
             assert "weekday" not in features.columns
+
+
+@pytest.mark.parametrize("use_weekday", [False, True])
+@pytest.mark.parametrize("use_holidays", [False, True])
+def test_global_model_aligns_holidays_with_target_dates(
+    monkeypatch: pytest.MonkeyPatch,
+    use_weekday: bool,
+    use_holidays: bool,
+) -> None:
+    start = datetime(2026, 11, 23)
+    horizon = 5
+
+    train_records: list[tuple[pl.DataFrame, list[float]]] = []
+    predict_records: list[pl.DataFrame] = []
+
+    class RecordingModel(BaseEstimator):  # type: ignore[misc]
+        def fit(self, x: pl.DataFrame, y: NDArray[np.float64]) -> Self:
+            train_records.append((x.clone(), y.tolist()))
+            return self
+
+        def predict(self, x: pl.DataFrame) -> NDArray[np.float64]:
+            predict_records.append(x.clone())
+            return np.zeros(x.height, dtype=np.float64)
+
+    def recording_factory(
+        *,
+        n_estimators: int = 5,
+        num_leaves: int = 31,
+        min_child_samples: int = 2,
+    ) -> MLForecast:
+        return MLForecast(
+            models={"lightgbm": RecordingModel()},
+            freq="1d",
+            lags=[1, 7],
+        )
+
+    monkeypatch.setattr(lightgbm_module, "create_global_lightgbm", recording_factory)
+
+    train = pl.DataFrame(
+        {
+            "series_id": [s for s in ("A", "B") for _ in range(35)],
+            "timestamp": [start + timedelta(days=day) for _ in ("A", "B") for day in range(35)],
+            "y": [float(day) for _ in ("A", "B") for day in range(35)],
+            "is_imputed": [False] * 70,
+        }
+    )
+
+    model = GlobalLightGBM(
+        use_weekday=use_weekday,
+        use_holidays=use_holidays,
+    )
+    model.fit(train, horizon=horizon)
+    predictions = model.predict().sort("series_id", "timestamp")
+
+    assert predictions.select("series_id", "timestamp").rows() == [
+        (series, start + timedelta(days=35 + day))
+        for series in ("A", "B")
+        for day in range(horizon)
+    ]
+    assert len(train_records) == horizon
+    assert len(predict_records) == horizon
+
+    for features, targets in train_records:
+        assert ("is_holiday" in features.columns) == use_holidays
+        assert ("weekday" in features.columns) == use_weekday
+
+        if use_holidays:
+            assert features["is_holiday"].to_list() == [
+                int((start + timedelta(days=int(target))).date() == datetime(2026, 12, 25).date())
+                for target in targets
+            ]
+
+        if use_weekday:
+            assert features["weekday"].to_list() == [
+                (start + timedelta(days=int(target))).isoweekday() for target in targets
+            ]
+
+    for day, features in enumerate(predict_records):
+        target_date = start + timedelta(days=35 + day)
+
+        assert ("is_holiday" in features.columns) == use_holidays
+        assert ("weekday" in features.columns) == use_weekday
+
+        if use_holidays:
+            assert (
+                features["is_holiday"].to_list()
+                == [int(target_date.date() == datetime(2027, 1, 1).date())] * 2
+            )
+
+        if use_weekday:
+            assert features["weekday"].to_list() == [target_date.isoweekday()] * 2
