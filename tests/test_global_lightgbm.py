@@ -289,3 +289,142 @@ def test_global_model_aligns_holidays_with_target_dates(
 
         if use_weekday:
             assert features["weekday"].to_list() == [target_date.isoweekday()] * 2
+
+
+@pytest.mark.parametrize(
+    ("observed", "forecasts"),
+    [(None, None), (pl.DataFrame(), None), (None, pl.DataFrame())],
+)
+def test_weather_features_require_both_tables(
+    observed: pl.DataFrame | None,
+    forecasts: pl.DataFrame | None,
+) -> None:
+    with pytest.raises(ValueError, match="weather"):
+        GlobalLightGBM(
+            observed_weather=observed,
+            weather_forecasts=forecasts,
+            weather_features=["temperature_mean_c"],
+        )
+
+
+def test_global_model_aligns_weather_with_target_dates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    start = datetime(2026, 1, 1)
+    cutoff = start + timedelta(days=34)
+    horizon = 2
+
+    train_records: list[tuple[pl.DataFrame, list[float]]] = []
+    predict_records: list[pl.DataFrame] = []
+
+    class RecordingModel(BaseEstimator):  # type: ignore[misc]
+        def fit(self, x: pl.DataFrame, y: NDArray[np.float64]) -> Self:
+            train_records.append((x.clone(), y.tolist()))
+            return self
+
+        def predict(self, x: pl.DataFrame) -> NDArray[np.float64]:
+            predict_records.append(x.clone())
+            return np.zeros(x.height, dtype=np.float64)
+
+    def recording_factory(
+        *,
+        n_estimators: int = 5,
+        num_leaves: int = 31,
+        min_child_samples: int = 2,
+    ) -> MLForecast:
+        return MLForecast(models={"lightgbm": RecordingModel()}, freq="1d", lags=[1, 7])
+
+    monkeypatch.setattr(lightgbm_module, "create_global_lightgbm", recording_factory)
+
+    train = pl.DataFrame(
+        {
+            "series_id": [s for s in ("A", "B") for _ in range(35)],
+            "timestamp": [start + timedelta(days=d) for _ in ("A", "B") for d in range(35)],
+            "y": [float(d) for _ in ("A", "B") for d in range(35)],
+            "is_imputed": [False] * 70,
+        }
+    )
+    observed = pl.DataFrame(
+        {
+            "timestamp": [start + timedelta(days=d) for d in range(35)],
+            "temperature_mean_c": [100.0 + d for d in range(35)],
+            "wind_speed_mean_kmh": [200.0 + d for d in range(35)],
+        }
+    )
+    forecasts = pl.DataFrame(
+        {
+            "cutoff": [cutoff] * horizon,
+            "timestamp": [cutoff + timedelta(days=d) for d in range(1, horizon + 1)],
+            "temperature_mean_c": [1001.0, 1002.0],
+            "wind_speed_mean_kmh": [2001.0, 2002.0],
+        }
+    )
+
+    model = GlobalLightGBM(
+        observed_weather=observed,
+        weather_forecasts=forecasts,
+        weather_features=["temperature_mean_c", "wind_speed_mean_kmh"],
+    )
+    model.fit(train, horizon=horizon)
+    model.predict()
+
+    assert len(train_records) == horizon
+    for features, targets in train_records:
+        assert features["temperature_mean_c"].to_list() == [100.0 + y for y in targets]
+        assert features["wind_speed_mean_kmh"].to_list() == [200.0 + y for y in targets]
+
+    assert len(predict_records) == horizon
+    for day, features in enumerate(predict_records):
+        assert features["temperature_mean_c"].to_list() == [1001.0 + day] * 2
+        assert features["wind_speed_mean_kmh"].to_list() == [2001.0 + day] * 2
+
+
+def test_global_lightgbm_predicts_with_weather_and_calendar() -> None:
+    start = datetime(2026, 1, 1)
+    cutoff = start + timedelta(days=34)
+
+    train = pl.DataFrame(
+        {
+            "series_id": [s for s in ("A", "B") for _ in range(35)],
+            "timestamp": [start + timedelta(days=d) for _ in ("A", "B") for d in range(35)],
+            "y": [float(d % 7 + 10) for _ in ("A", "B") for d in range(35)],
+            "is_imputed": [False] * 70,
+        }
+    )
+    observed = pl.DataFrame(
+        {
+            "timestamp": [start + timedelta(days=d) for d in range(35)],
+            "temperature_mean_c": [10.0] * 35,
+            "wind_speed_mean_kmh": [8.0] * 35,
+            "precipitation_sum_mm": [0.0] * 35,
+        }
+    )
+    forecasts = pl.DataFrame(
+        {
+            "cutoff": [cutoff] * 2,
+            "timestamp": [cutoff + timedelta(days=d) for d in (1, 2)],
+            "temperature_mean_c": [11.0, 12.0],
+            "wind_speed_mean_kmh": [9.0, 10.0],
+            "precipitation_sum_mm": [0.0, 1.0],
+        }
+    )
+
+    model = GlobalLightGBM(
+        use_weekday=True,
+        use_holidays=True,
+        observed_weather=observed,
+        weather_forecasts=forecasts,
+        weather_features=[
+            "temperature_mean_c",
+            "wind_speed_mean_kmh",
+            "precipitation_sum_mm",
+        ],
+    )
+    model.fit(train, horizon=2)
+    predictions = model.predict().sort("series_id", "timestamp")
+
+    assert predictions.select("series_id", "timestamp").rows() == [
+        (series, cutoff + timedelta(days=day)) for series in ("A", "B") for day in (1, 2)
+    ]
+    assert predictions["y_pred"].is_not_null().all()
+    assert predictions["y_pred"].is_finite().all()
