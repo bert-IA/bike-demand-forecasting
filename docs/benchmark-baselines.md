@@ -98,3 +98,24 @@ recorded `git_dirty=true`, so their metadata do not establish that weekday
 was the only code difference. A clean, reproducible comparison is still
 needed. The final test period remains excluded from the benchmark, but part
 of it was previously examined during EDA and is therefore not fully blind.
+
+## Exploratory weather run
+
+On the 13 validation cutoffs, mean MASE was:
+
+- LightGBM without weather: 1.1450;
+- with temperature: 1.5577;
+- with temperature, wind and precipitation: 1.5905;
+- with a daily rain indicator: 1.1852;
+- with daytime precipitation above 3 mm per hour: 1.1379.
+
+The final gain is below the 0.02 materiality threshold in ADR-0002.
+The threshold was explored on these same validation cutoffs.
+
+Among 168 days with comparable weather observations, none of the seven
+observed threshold exceedances was forecast; two were forecast but not
+observed. The sources represent different locations.
+
+These results remain exploratory. Weather availability at the decision
+time is not confirmed, and part of the final test period was previously
+examined during EDA. The snapshot was captured with uncommitted changes.
