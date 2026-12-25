@@ -10,7 +10,8 @@ Compare point forecasts from three models on daily bike counts:
 
 The backtest uses 13 validation cutoffs, from March 23 to September 7, 2026,
 with a 14-day forecast horizon. The last validation window ends on
-September 21, 2026. The final test period remains reserved.
+September 21, 2026. The final test period is excluded from these backtests,
+but part of it was previously examined during EDA and is not fully blind.
 
 The evaluated observations and seasonal references were verified to be
 identical across the three models. Each series-cutoff pair has equal weight
@@ -46,8 +47,9 @@ for seasonal naive and 0.993 for last value, across 104 pairs with
   explored later using an appropriate time-based tuning protocol.
 - Prediction intervals, execution costs and the final test period remain
   to be evaluated. No champion has been selected at this stage.
-- This summary reports an interactive exploration; a reproducible execution
-  workflow remains to be formalized.
+- This summary reports an interactive exploration. The current benchmark
+  script saves results and metadata, but this alone does not establish that
+  these earlier results can be reproduced.
 
 ## Exploratory Holt-Winters run
 
@@ -68,6 +70,20 @@ a convergence warning stops the benchmark.
 Mean MASE was 1.1317, compared with 1.0935 for seasonal exponential
 smoothing. Mean WAPE was 0.2702. These results are preliminary:
 the model configuration has not been tuned and no champion is selected.
+
+## Exploratory SARIMA with holidays
+
+In the December 4 benchmark, SARIMA(1,0,0)(1,1,1,7) was evaluated
+with and without a French public-holiday indicator. Both variants used
+normalization and the Powell optimizer. On the same 1,305 series-cutoff
+pairs, MASE was lower with holidays on 968 pairs and lower without holidays
+on 337. The mean paired difference (with holidays minus without) was
+-0.0687.
+
+These are exploratory results, not independent observations or proof of a
+general improvement. The recorded Git state was dirty, so the exact code
+used is not fully captured. This run uses a different SARIMA configuration
+from the earlier SARIMA result above.
 
 ## Exploratory global LightGBM runs
 
@@ -119,3 +135,32 @@ observed. The sources represent different locations.
 These results remain exploratory. Weather availability at the decision
 time is not confirmed, and part of the final test period was previously
 examined during EDA. The snapshot was captured with uncommitted changes.
+
+## Exploratory N-HiTS and LSTM runs
+
+N-HiTS and LSTM were explored with 28 days of input and a 14-day horizon.
+Both were tested on the validation cutoffs with 100 fixed training steps
+and with an internal early-stopping selection followed by retraining.
+The documented experiments used one random seed and CPU.
+
+For N-HiTS, on 1,185 comparable series-cutoff pairs with complete horizons
+and calculable WAPE, the mean WAPE was 23.05% for 100 fixed steps, 24.93%
+for early stopping followed by retraining, and 23.20% for seasonal naive.
+These are means of per-series-cutoff scores, not global WAPEs. Incomplete
+horizons are excluded from this comparison. The internal validation loss
+also includes imputed values, which are estimates rather than observations.
+
+For LSTM, on 1,185 complete, comparable pairs across the ten models in the
+saved comparison, mean WAPE was 32.63% with 100 fixed steps and 31.22% with
+early stopping and retraining, versus 22.17% for LightGBM. A recursive LSTM
+was also tried on one cutoff only. These experiments do not establish that
+other configurations would perform similarly.
+
+All these findings are exploratory: the validation cutoffs were used during
+development, the series-cutoff pairs are not independent, and no champion
+has been selected. The local analysis notebooks `04_benchmark_analysis.ipynb`
+and `05_nhits.ipynb` are not currently tracked by Git; the local snapshots
+under `data/results/` are ignored by Git and are not available in a clone.
+For the N-HiTS and LSTM snapshots, metadata were captured when saving, not
+necessarily when training; model weights and the complete original training
+environment were not saved. These snapshots do not prove reproducibility.

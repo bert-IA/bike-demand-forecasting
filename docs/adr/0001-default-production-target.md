@@ -30,7 +30,11 @@ milestone M5).
 
 ## Consequences
 
-- Anything that fits Scenario A also fits B and C, so the default is safe.
+- Correction to the original rationale: fitting Scenario A does not guarantee
+  compliance with B or C. Their API p95 latency limits are stricter (150 ms
+  and 100 ms, versus 200 ms in A), and more resources do not by themselves
+  guarantee lower latency. Each scenario must be evaluated against its own
+  budgets. The decision to use A as the default remains unchanged.
 - Some accuracy may be left on the table; this cost is measured explicitly as
   the "price of the constraint" (see ADR-0002) and presented to the client.
 - Inference-time GPU use is forbidden in A and B; GPU is for training only.
