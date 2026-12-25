@@ -155,6 +155,6 @@ activity in Paris.
 
 ## Reproducibility
 
-The EDA notebook contains the code and detailed outputs. Key charts are
-available in [`figures/`](figures/). The notebook should run from top to bottom
-with the project environment before the report is updated.
+The EDA notebook contains the code. Key charts are available in
+[`figures/`](figures/). The notebook should run from top to bottom with the
+project environment before the report is updated.

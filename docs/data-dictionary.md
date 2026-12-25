@@ -41,7 +41,7 @@ A day is *absent* when the series has no row for it. A zero is an observed value
 | `days_missing_at_end` | Int64 | no | dataset | Days between `last_timestamp` and the dataset end (early stop). |
 | `dataset_coverage` | Float64 | no | dataset | `n_observations / full_span_days`. Share of the dataset window covered (0 to 1). |
 | `days_before_first_positive` | Int64 | yes | series | Days between `first_timestamp` and `first_positive_timestamp` (leading zeros). Null for a dead counter. |
-| `longest_gap` | Int64 | no | series | Longest run of consecutive absent days; 0 if none. |
+| `longest_gap` | Int64 | yes | series | Longest run of consecutive absent days; 0 if none and the series has at least two observations. Null for a series with only one observation. |
 | `longest_zero_run` | UInt32 | no | series | Longest run of consecutive zero days from `first_positive_timestamp` onwards. An absent day breaks a run. 0 if none, and 0 for a dead counter. |
 
 ## Identity
@@ -77,6 +77,9 @@ Dataset window 2025-09-25 to 2026-10-24 (`full_span_days = 395`), 113 series.
   separated from mid-series zeros.
 - `longest_zero_run` is 0 for a dead counter because it has no active part; check
   `first_positive_timestamp` for that case.
+- For a series with one observation, `compute_quality` returns a null `longest_gap`.
+  The benchmark's eligibility report fills the corresponding `longest_active_gap`
+  with 0; `select_series` does not fill `longest_gap`.
 
 ## 2. Selection table
 
@@ -90,12 +93,14 @@ are strict.
 | `series_id` | String | no | Counter identifier. |
 | `dead` | Boolean | no | `first_positive_timestamp` is null: never a positive value. |
 | `early_stop` | Boolean | no | `days_missing_at_end > max_days_missing_at_end`. |
-| `large_gap` | Boolean | no | `longest_gap > max_gap_days`: too long to interpolate. |
+| `large_gap` | Boolean | yes | `longest_gap > max_gap_days`: too long to interpolate. Null when `longest_gap` is null. |
 | `too_short` | Boolean | no | Useful days `< min_useful_days`, with useful days = `calendar_span_days - days_before_first_positive`. False for a dead counter (already flagged `dead`). |
-| `kept` | Boolean | no | True only if none of the four reasons applies. |
+| `kept` | Boolean | yes | True only if none of the four reasons applies. Null if `large_gap` is null and no other rejection reason is true. |
 
-A series can have several reasons. Real dataset: 105 kept, 8 discarded (1 dead, 4 early stop,
-3 large gap; two early-stop series are also too short).
+A series can have several reasons. Real dataset: 105 kept and 8 discarded.
+Among the discarded series, 1 is dead, 5 are flagged early stop and 3 are flagged
+large gap. One early-stop series is also dead, and two are also too short.
+These counts overlap and must not be added to obtain the number discarded.
 
 ## 3. Daily grid
 

@@ -220,8 +220,16 @@ métadonnées. Leurs noms partagent un même préfixe horodaté :
 - `wape` : les scores WAPE et leurs statuts par série et coupure ;
 - `mase` : les scores MASE et RMSSE et leurs statuts par série et coupure.
 
-Avec trois modèles, une exécution réussie produit donc 19 fichiers. Avant
-la sauvegarde, le benchmark vérifie que les lignes d'évaluation et les
+Avec la configuration actuelle de `configs/benchmark_bike_validation.yaml`,
+le script évalue six configurations : dernière valeur, naïf saisonnier,
+lissage exponentiel saisonnier, SARIMA sans jours fériés, SARIMA avec jours
+fériés et LightGBM. Une exécution réussie produit donc normalement
+**37 fichiers** : six fichiers pour chacune des six configurations et un
+JSON de métadonnées. Le SARIMA avec jours fériés est conditionné par
+`models.sarima.use_holidays` : le nombre de fichiers dépend donc de la
+configuration et des modèles définis dans le script.
+
+Avant la sauvegarde, le benchmark vérifie que les lignes d'évaluation et les
 références saisonnières sont identiques entre modèles. Ces contrôles ne
 prouvent pas à eux seuls que les données d'entraînement sont identiques.
 

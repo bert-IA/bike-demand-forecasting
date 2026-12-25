@@ -59,3 +59,16 @@ maintainable by one person, and light enough for a small server.
   because the layers communicate through contracts (data schema, OpenAPI).
 - Several tools are young and move fast; versions are pinned by the lockfile
   and upgrades go through CI.
+
+## Implementation note
+
+The choices above record the original accepted target, not a claim that every
+component has been implemented. In the current code, exponential smoothing,
+Holt-Winters and SARIMA use `statsmodels`, rather than the `statsforecast`
+choice recorded above. The N-HiTS and LSTM experiments examined so far ran
+on CPU; the GPU-through-WSL2 statement is a planned option, not a description
+of those runs.
+
+This note records the divergence without changing the historical decision.
+Whether to adopt `statsmodels` as the target or return to `statsforecast`
+requires an explicit decision, documented in a new or amended ADR.
