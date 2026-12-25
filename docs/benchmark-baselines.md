@@ -158,9 +158,10 @@ other configurations would perform similarly.
 
 All these findings are exploratory: the validation cutoffs were used during
 development, the series-cutoff pairs are not independent, and no champion
-has been selected. The local analysis notebooks `04_benchmark_analysis.ipynb`
-and `05_nhits.ipynb` are not currently tracked by Git; the local snapshots
-under `data/results/` are ignored by Git and are not available in a clone.
+has been selected. The [benchmark analysis](../notebooks/04_benchmark_analysis.ipynb)
+and [N-HiTS/LSTM](../notebooks/05_nhits.ipynb) notebooks document the
+explorations. Their local snapshots under `data/results/` are ignored by Git
+and are not available in a clone.
 For the N-HiTS and LSTM snapshots, metadata were captured when saving, not
 necessarily when training; model weights and the complete original training
 environment were not saved. These snapshots do not prove reproducibility.

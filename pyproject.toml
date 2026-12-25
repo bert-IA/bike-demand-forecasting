@@ -30,6 +30,9 @@ build-backend = "uv_build"
 module-name = "forecasting"
 
 [dependency-groups]
+deep-learning = [
+    "neuralforecast>=3.4.0",
+]
 dev = [
     "ipykernel>=7.4.0",
     "jupyterlab>=4.6.4",
